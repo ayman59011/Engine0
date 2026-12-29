@@ -4605,7 +4605,7 @@ impl Editor {
         }
         tabs.extend(self.open_script.iter().copied());
         crate::plugin_host::script_docs::sync_tabs(&tabs);
-        self.scripts.sync_analysis(&tabs, rustudio_core::rustudio_settings::luau_analysis());
+        self.scripts.sync_analysis(&tabs, rustudio_core::rustudio_settings::luau_analysis(), crate::script_editor::type_check_mode(&self.game.doc));
         if let Some((_, Tab::Script(r))) = dock.find_active_focused() {
             crate::plugin_host::script_docs::set_active(Some(*r));
         }

@@ -4160,7 +4160,7 @@ impl Editor {
             }
         }
         self.mobile_ui.open_scripts.retain(|r| self.game.doc.exists(*r));
-        self.scripts.sync_analysis(&self.mobile_ui.open_scripts, rustudio_core::rustudio_settings::luau_analysis());
+        self.scripts.sync_analysis(&self.mobile_ui.open_scripts, rustudio_core::rustudio_settings::luau_analysis(), crate::script_editor::type_check_mode(&self.game.doc));
         if self.mobile_ui.active_script.is_some_and(|r| !self.game.doc.exists(r)) {
             self.mobile_ui.active_script = self.mobile_ui.open_scripts.first().copied();
         }

@@ -327,6 +327,9 @@ fn parse(text: &str) -> Option<Rules> {
         ("Workspace", "StreamingMinRadius", MKind::Property, poco, poco, false),
         ("Workspace", "StreamingTargetRadius", MKind::Property, poco, poco, false),
         ("Workspace", "AuthorityMode", MKind::Property, free, poco, false),
+        // (the reference: scripts may read it, only plugins, the command bar
+        // and Properties set it; the 0.750 dump has no security on it)
+        ("Workspace", "FallHeightEnabled", MKind::Property, free, poco, false),
         ("BaseWrap", "CageMeshContent", MKind::Property, free, poco, false),
         ("BaseWrap", "CageMeshId", MKind::Property, free, poco, false),
         ("BaseWrap", "CageOrigin", MKind::Property, free, poco, false),

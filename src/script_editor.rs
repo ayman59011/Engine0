@@ -2315,10 +2315,11 @@ impl ScriptTabs {
     /// Retains open script buffers (including inactive and detached tabs) and
     /// releases the native Luau worker only when all tabs close or the setting
     /// changes.
-    pub(crate) fn sync_analysis(&mut self, open: &[Ref], enabled: bool) {
+    /// `mode`: `type_check_mode` of the place.
+    pub(crate) fn sync_analysis(&mut self, open: &[Ref], enabled: bool, mode: u32) {
         self.bufs.retain(|r, _| open.contains(r));
         #[cfg(target_arch = "wasm32")]
-        let _ = enabled;
+        let _ = (enabled, mode);
         #[cfg(not(target_arch = "wasm32"))]
         {
             if self.bufs.is_empty() {
@@ -2327,8 +2328,9 @@ impl ScriptTabs {
             if self.bufs.is_empty() || self.luau.enabled != enabled {
                 self.luau.release();
             }
-            if self.luau.enabled != enabled {
+            if self.luau.enabled != enabled || self.luau.mode != mode {
                 self.luau.enabled = enabled;
+                self.luau.mode = mode;
                 for buf in self.bufs.values_mut() {
                     buf.pending_local = None;
                     buf.pending_types = None;
@@ -2342,6 +2344,12 @@ impl ScriptTabs {
             }
         }
     }
+}
+
+/// Workspace.LuauTypeCheckMode: how scripts without a mode line of their own
+/// are type checked (Enum.LuauTypeCheckMode).
+pub(crate) fn type_check_mode(doc: &rustudio_core::doc::Document) -> u32 {
+    doc.workspace().and_then(|ws| rustudio_core::doc::enum_u32(doc.prop(ws, "LuauTypeCheckMode"))).unwrap_or(0)
 }
 
 fn vim_clipboard_text(explicit: bool) -> Option<String> {
@@ -8243,17 +8251,17 @@ mod tests {
         output.textures_delta.clear();
         let tabs = &mut app.ed.scripts;
         assert!(tabs.bufs[&a].checked.is_some());
-        tabs.sync_analysis(&[b], true);
+        tabs.sync_analysis(&[b], true, 0);
         assert!(!tabs.bufs.contains_key(&a));
         assert!(tabs.bufs[&b].checked.is_some());
         tabs.bufs.get_mut(&b).unwrap().pending_types = tabs.luau.start("print(1)", None, None);
-        tabs.sync_analysis(&[b], false);
+        tabs.sync_analysis(&[b], false, 0);
         assert!(tabs.bufs[&b].pending_types.is_none());
         assert!(tabs.bufs[&b].checked.is_none());
         assert!(tabs.luau.start("print(1)", None, None).is_none());
-        tabs.sync_analysis(&[b], true);
+        tabs.sync_analysis(&[b], true, 0);
         assert!(tabs.luau.start("print(1)", None, None).unwrap().wait().is_some());
-        tabs.sync_analysis(&[], true);
+        tabs.sync_analysis(&[], true, 0);
         assert!(tabs.bufs.is_empty());
     }
 

@@ -118,6 +118,7 @@ fn frontend() -> Option<Frontend> {
 struct Job {
     source: Weak<str>,
     cursor: Option<usize>,
+    mode: u32,
     reply: mpsc::Sender<Vec<Item>>,
     ctx: Option<egui::Context>,
 }
@@ -126,6 +127,8 @@ struct Job {
 /// any current query and free its arenas without blocking the UI.
 pub(super) struct Worker {
     pub enabled: bool,
+    /// Workspace.LuauTypeCheckMode.
+    pub mode: u32,
     sender: Option<mpsc::Sender<Job>>,
 }
 
@@ -133,6 +136,7 @@ impl Default for Worker {
     fn default() -> Self {
         Self {
             enabled: rustudio_core::rustudio_settings::luau_analysis(),
+            mode: 0,
             sender: None,
         }
     }
@@ -144,6 +148,7 @@ fn run(rx: mpsc::Receiver<Job>) {
         let Job {
             source,
             cursor,
+            mode,
             reply,
             ctx,
         } = job;
@@ -157,7 +162,7 @@ fn run(rx: mpsc::Receiver<Job>) {
             log::error!("Could not initialize Luau Analysis");
             continue;
         };
-        if let Some(result) = checker.query(&source, cursor) {
+        if let Some(result) = checker.query(&source, cursor, mode) {
             let _ = reply.send(result);
         } else {
             // Keep the Frontend (and its registered builtins/Roblox types) alive;
@@ -201,6 +206,7 @@ impl Worker {
         let job = Job {
             source: Arc::downgrade(&source),
             cursor,
+            mode: self.mode,
             reply: tx,
             ctx,
         };

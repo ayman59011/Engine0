@@ -21782,6 +21782,23 @@ mod tests {
         assert!(matches!(stored.get(&"WarpContent".into()), Some(Variant::Content(c)) if c.as_uri() == Some("rbxassetid://7")), "{stored:?}");
     }
 
+    /// Workspace.FallHeightEnabled is on in a new place, and scripts only
+    /// read it.
+    #[test]
+    fn fall_height_enabled_is_read_only_to_scripts() {
+        let out = run(r#"
+            assert(workspace.FallHeightEnabled == true, tostring(workspace.FallHeightEnabled))
+            local ok, err = pcall(function() workspace.FallHeightEnabled = false end)
+            assert(not ok and tostring(err):find("FallHeightEnabled"), tostring(err))
+            assert(workspace.FallHeightEnabled == true)
+            assert(workspace.AirTurbulenceIntensity == 0)
+            workspace.AirTurbulenceIntensity = 0.5
+            assert(workspace.AirTurbulenceIntensity == 0.5)
+            print("fall height passed")
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("fall height passed")), "{out:?}");
+    }
+
     #[test]
     fn folder_icon_tint_uses_studio_byte_channels() {
         let out = run(r#"

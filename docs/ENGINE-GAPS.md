@@ -493,6 +493,37 @@ not implemented.
 
 UIBlur and UIBlurStrength round-trip in places. File → Beta Features enables insertion and ScreenGui backdrop rendering on native wgpu. CanvasGroup and world-space UI are excluded.
 
+### Workspace settings
+
+`api_stubs.rs` lists every Workspace member, most of which already act. Read
+through one by one against Roblox's reference (December 2026), these did
+nothing and now do:
+
+- **FallHeightEnabled**: off, nothing is removed below
+  FallenPartsDestroyHeight; scripts can only read it. A NaN height, which
+  places use for the same, no longer reads as -500, and -infinity is the
+  -50 000 floor.
+- **TouchesUseCollisionGroups** (and TouchEventsUseCollisionGroups, taken as
+  its RolloutState successor: undocumented): on, groups that don't collide
+  don't touch. Off, the default, they do: loose parts never fired Touched
+  across such groups before, only characters did (`group_touches`).
+- **AirTurbulenceIntensity**: gusts for FluidForces. The rules are the
+  reference's; the size and pace of the gusts are estimated
+  (`mech::wind_turbulence`). AtmosphereSensor doesn't read them yet.
+- **IKControlConstraintSupport**: Disabled, IKControls ignore constraints.
+- **LuauTypeCheckMode**: how the script editor checks a script without a
+  mode line of its own.
+
+Still without effect here: RejectCharacterDeletions, SandboxedInstanceMode
+(capabilities are always on), ClientAnimatorThrottling,
+PredictiveStreamingMode, PathfindingUseImprovedSearch, UseNewLuauTypeSolver
+(always the new one), MeshPartHeadsAndAccessories,
+MeshStreamingAndImprovedLods, EnableSLIMAvatars, ImprovedPhysicsReplication,
+LayeredClothingCacheOptimizations, RenderingCacheOptimizations and
+AllowThirdPartySales. Not in the reference, so nothing to go by:
+StreamingAdaptiveRadius, ParticlesUseDynamicWind, ExpandedTerrain,
+AvatarUnificationMode, MapTVRemoteToGamepadKeycodes.
+
 ### Collision group notifications
 
 Studio reflection and script captures expose `PhysicsService.CollisionGroupCollidableChanged`

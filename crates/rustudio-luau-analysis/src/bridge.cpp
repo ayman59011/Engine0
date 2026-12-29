@@ -202,8 +202,13 @@ struct Editor
         freeze(arena);
     }
 
-    bool query(std::string source, const Position* cursor, void* out, Emit emit)
+    bool query(std::string source, const Position* cursor, Mode mode, void* out, Emit emit)
     {
+        if (config.defaultConfig.mode != mode)
+        {
+            config.defaultConfig.mode = mode;
+            frontend.clear();
+        }
         if (source != document.source || !frontend.getSourceModule("editor"))
         {
             frontend.clear();
@@ -296,14 +301,16 @@ extern "C" void rustudio_analysis_destroy(void* editor) noexcept
     delete static_cast<Editor*>(editor);
 }
 
-extern "C" bool rustudio_analysis_query(void* editor, Text source, bool complete, uint32_t line, uint32_t column, void* out, Emit emit) noexcept
+extern "C" bool rustudio_analysis_query(void* editor, Text source, bool complete, uint32_t line, uint32_t column, uint32_t mode, void* out, Emit emit) noexcept
 {
     if (!editor || !emit)
         return false;
     try
     {
         Luau::Position pos{line, column};
-        return static_cast<Editor*>(editor)->query(source.str(), complete ? &pos : nullptr, out, emit);
+        // (Enum.LuauTypeCheckMode)
+        Luau::Mode checked = mode == 1 ? Luau::Mode::NoCheck : mode == 3 ? Luau::Mode::Strict : Luau::Mode::Nonstrict;
+        return static_cast<Editor*>(editor)->query(source.str(), complete ? &pos : nullptr, checked, out, emit);
     }
     catch (...) { return false; }
 }

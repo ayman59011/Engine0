@@ -3165,6 +3165,42 @@ print("anim-pass")
 "#, 60);
     }
 
+    /// Workspace.IKControlConstraintSupport: a locked elbow keeps the hand
+    /// from the target, unless constraints are ignored.
+    #[test]
+    fn ik_ignores_constraints_when_support_is_disabled() {
+        for (support, reaches) in [(0, false), (1, true), (2, false)] {
+            run_with(&format!(r#"
+local model = Instance.new("Model", workspace)
+local function piece(name, y)
+    local p = Instance.new("Part", model); p.Name = name; p.CFrame = CFrame.new(0, y, 0); return p
+end
+local base, upper, lower, hand = piece("Base", 0), piece("Upper", -0.5), piece("Lower", -1.5), piece("Hand", -2)
+base.Anchored = true
+local function joint(p0, p1, c0, c1)
+    local j = Instance.new("Motor6D"); j.Part0 = p0; j.Part1 = p1; j.C0 = c0; j.C1 = c1; j.Parent = p1
+end
+joint(base, upper, CFrame.new(), CFrame.new(0, 0.5, 0))
+joint(upper, lower, CFrame.new(0, -0.5, 0), CFrame.new(0, 0.5, 0))
+joint(lower, hand, CFrame.new(0, -0.5, 0), CFrame.new())
+local a0 = Instance.new("Attachment", upper); a0.CFrame = CFrame.new(0, -0.5, 0)
+local a1 = Instance.new("Attachment", lower); a1.CFrame = CFrame.new(0, 0.5, 0)
+local h = Instance.new("HingeConstraint"); h.Attachment0 = a0; h.Attachment1 = a1
+h.LimitsEnabled = true; h.LowerAngle = 0; h.UpperAngle = 0; h.Parent = model
+local tgt = Instance.new("Part", workspace); tgt.Anchored = true; tgt.CFrame = CFrame.new(1, -0.5, 0.3)
+local ik = Instance.new("IKControl", model)
+ik.ChainRoot = upper; ik.EndEffector = hand; ik.Target = tgt; ik.Type = Enum.IKControlType.Position; ik.SmoothTime = 0
+task.wait(0.2)
+local miss = (ik:GetNodeWorldCFrame(3).Position - tgt.Position).Magnitude
+assert((miss < 0.05) == {reaches}, tostring(miss))
+print("anim-pass")
+"#), 60, |d| {
+                let ws = d.workspace().unwrap();
+                d.set_prop_live(ws, "IKControlConstraintSupport".into(), rbx_dom_weak::types::Variant::Enum(rbx_dom_weak::types::Enum::from_u32(support)));
+            });
+        }
+    }
+
     #[test]
     fn play_emote_and_get_anim_track_by_id() {
         // CoreScripts (EmotesMenu/Thunks/PlayEmote.lua) invoke

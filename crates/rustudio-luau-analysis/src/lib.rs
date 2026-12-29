@@ -110,6 +110,7 @@ extern "C" {
         complete: bool,
         line: u32,
         column: u32,
+        mode: u32,
         out: *mut c_void,
         emit: unsafe extern "C" fn(*mut c_void, RawItem<'_>),
     ) -> bool;
@@ -145,7 +146,9 @@ impl Frontend {
     }
 
     /// None requests diagnostics and hover types. A cursor requests completions.
-    pub fn query(&mut self, source: &str, cursor: Option<usize>) -> Option<Vec<Item>> {
+    /// `mode` (Enum.LuauTypeCheckMode) is what a script without a `--!strict`,
+    /// `--!nonstrict` or `--!nocheck` line is checked with.
+    pub fn query(&mut self, source: &str, cursor: Option<usize>, mode: u32) -> Option<Vec<Item>> {
         let before = source.get(..cursor.unwrap_or(0))?;
         let line = before.bytes().filter(|&b| b == b'\n').count();
         let column = before.rsplit('\n').next()?.len();
@@ -158,6 +161,7 @@ impl Frontend {
                 cursor.is_some(),
                 line.try_into().ok()?,
                 column.try_into().ok()?,
+                mode,
                 (&mut items as *mut Vec<Item>).cast(),
                 emit,
             )
@@ -180,7 +184,7 @@ mod tests {
     fn consecutive_queries_replace_the_module_and_reuse_builtins() {
         let mut frontend = Frontend::new(&[], Duration::from_secs(1)).unwrap();
         let src = "--!strict\nlocal x: number = 'oops'\nprint(x)";
-        let result = frontend.query(src, None).unwrap();
+        let result = frontend.query(src, None, 0).unwrap();
         assert!(
             result
                 .iter()
@@ -188,13 +192,23 @@ mod tests {
             "{result:?}"
         );
         let src = "local value = {hello = 1}\nvalue.";
-        let results = frontend.query(src, Some(src.len())).unwrap();
+        let results = frontend.query(src, Some(src.len()), 0).unwrap();
         assert!(results.iter().any(|v| v.name == "hello"), "{results:?}");
         assert!(frontend
-            .query("print(math.abs(1))", None)
+            .query("print(math.abs(1))", None, 0)
             .unwrap()
             .iter()
             .all(|i| i.kind != Kind::Error));
-        assert!(frontend.query("é", Some(1)).is_none());
+        // The mode is the place's; a script's own line wins over it.
+        let mut wrong = |src: &str, mode: u32| {
+            let items = frontend.query(src, None, mode).unwrap();
+            (items.iter().any(|i| i.kind == Kind::Error), items.iter().any(|i| i.kind == Kind::NoCheck))
+        };
+        let src = "local x: number = 'oops'\nprint(x)";
+        assert_eq!(wrong(src, 0), (false, false), "Default is Nonstrict");
+        assert_eq!(wrong(src, 1), (false, true), "NoCheck");
+        assert_eq!(wrong(src, 3), (true, false), "Strict");
+        assert_eq!(wrong(&format!("--!nocheck\n{src}"), 3), (false, true));
+        assert!(frontend.query("é", Some(1), 0).is_none());
     }
 }

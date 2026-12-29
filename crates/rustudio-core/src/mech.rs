@@ -414,6 +414,8 @@ pub const STUDIO_PHYSICS_HZ: f32 = 240.0; // Studio's physics step rate; a chara
 pub const PHYSICS_SUBSTEPS: usize = 1; // rapier solver iterations per 1/240 s world step (SPEC §4.1.4: 1–2; perf measured in)
 pub const FALLEN_PARTS_HEIGHT: f32 = -500.0; // Workspace.FallenPartsDestroyHeight default
 
+pub const FALLEN_PARTS_HEIGHT_MIN: f32 = -50_000.0; // Studio clamps FallenPartsDestroyHeight here (it cannot be set lower)
+
 // Character (Play)
 pub const WALK_SPEED: f32 = 16.0; // Humanoid.WalkSpeed default
 pub const JUMP_HEIGHT: f32 = 7.2; // Humanoid.JumpHeight default
@@ -1711,6 +1713,44 @@ pub fn wind_scale_at(y: f32) -> f32 {
         return 0.0;
     }
     (y.max(7.68e-5) / 5.0).powf(0.20735).min(3.0)
+}
+
+// Workspace.AirTurbulenceIntensity. Roblox's reference gives the range (0 to
+// 1), that the fluctuations grow linearly with GlobalWind, and that without
+// wind they grow exponentially with the intensity and average out to zero. It
+// gives no figures: the field below is an estimate.
+/// The swirls' sizes (studs).
+const TURBULENCE_SIZES: [f32; 3] = [60.0, 25.0, 11.0];
+/// Without wind: `CALM × (e^(CALM_EXP × intensity) − 1)` studs/s, 20 at 1.
+const TURBULENCE_CALM: f32 = 1.05;
+const TURBULENCE_CALM_EXP: f32 = 3.0;
+/// How fast a swirl changes by itself (radians per second for its speed over its size).
+const TURBULENCE_CHURN: f32 = 1.0;
+
+/// The wind's fluctuation at `pos` and `t` seconds (studs/s): along each
+/// axis its root mean square is `intensity` of the wind's speed (what
+/// aerodynamics calls turbulence intensity). The swirls drift with the wind.
+pub fn wind_turbulence(pos: glam::Vec3, t: f32, wind: glam::Vec3, intensity: f32) -> glam::Vec3 {
+    let k = intensity.clamp(0.0, 1.0);
+    if k.is_nan() || k <= 0.0 {
+        return glam::Vec3::ZERO;
+    }
+    let speed = wind.length();
+    let rms = if speed > 0.0 { k * speed } else { TURBULENCE_CALM * ((TURBULENCE_CALM_EXP * k).exp() - 1.0) };
+    let at = (pos - wind * t).as_dvec3();
+    let mut out = [0.0f64; 3];
+    for (i, size) in TURBULENCE_SIZES.into_iter().enumerate() {
+        let n = std::f64::consts::TAU / size as f64;
+        let churn = TURBULENCE_CHURN as f64 * rms as f64 / size as f64 * t as f64;
+        for (axis, v) in out.iter_mut().enumerate() {
+            // (across the axis it blows along, as a swirl does)
+            let (a, b) = (at[(axis + 1) % 3], at[(axis + 2) % 3]);
+            let phase = (i * 3 + axis) as f64 * 2.4;
+            *v += (n * (a + 0.6 * b + 0.3 * at[axis]) + churn + phase).sin();
+        }
+    }
+    let scale = rms * (2.0 / TURBULENCE_SIZES.len() as f32).sqrt();
+    glam::Vec3::new(out[0] as f32, out[1] as f32, out[2] as f32) * scale
 }
 
 /// Altitude-dependent air density fitted to Studio's AtmosphereSensor.

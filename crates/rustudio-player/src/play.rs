@@ -18124,6 +18124,50 @@ mod autoplay_sound_tests {
         game.stop_play(&mut ());
     }
 
+    /// In Play: a falling part's Touched across collision groups that don't
+    /// collide, and FallHeightEnabled off, follow Workspace's settings.
+    #[test]
+    fn workspace_touch_and_fall_settings_act_in_play() {
+        for changed in [false, true] {
+            let mut game = Game::new(None);
+            let ws = game.doc.workspace().unwrap();
+            if changed {
+                game.doc.set_prop_live(ws, "TouchesUseCollisionGroups".into(), true.into());
+                game.doc.set_prop_live(ws, "FallHeightEnabled".into(), false.into());
+            }
+            game.doc.set_prop_live(ws, "FallenPartsDestroyHeight".into(), 60.0f32.into());
+            let sss = game.doc.find_child(game.doc.dom.root_ref(), "ServerScriptService").unwrap();
+            let source = r#"
+                local physics = game:GetService("PhysicsService")
+                physics:RegisterCollisionGroup("Ghosts")
+                physics:CollisionGroupSetCollidable("Ghosts", "Default", false)
+                local gate = Instance.new("Part")
+                gate.Anchored = true
+                gate.CollisionGroup = "Ghosts"
+                gate.Position = Vector3.new(80, 90, 80)
+                gate.Parent = workspace
+                workspace:SetAttribute("Hits", 0)
+                gate.Touched:Connect(function() workspace:SetAttribute("Hits", workspace:GetAttribute("Hits") + 1) end)
+                local ball = Instance.new("Part")
+                ball.Name = "FallingBall"
+                ball.Position = Vector3.new(80, 96, 80)
+                ball.Parent = workspace
+            "#;
+            game.doc.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", source));
+            game.start_play_joined();
+            let ctx = egui::Context::default();
+            for _ in 0..70 {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+            let check = format!(
+                "assert(workspace:GetAttribute('Hits') == {}, tostring(workspace:GetAttribute('Hits'))) assert((workspace:FindFirstChild('FallingBall') ~= nil) == {changed}, 'ball')",
+                i32::from(!changed),
+            );
+            assert_eq!(game.run_luau(Side::Server, &check), None, "changed: {changed}");
+            game.stop_play(&mut ());
+        }
+    }
+
     #[test]
     fn solo_client_sensor_does_not_leak_to_server_touched() {
         let mut game = Game::new(None);

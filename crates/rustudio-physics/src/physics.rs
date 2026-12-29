@@ -1907,8 +1907,17 @@ pub struct Physics {
     pub air_density: f32,
     /// Workspace.GlobalWind (studs/s).
     pub global_wind: Vec3,
+    /// Workspace.AirTurbulenceIntensity (0 to 1).
+    pub air_turbulence: f32,
+    /// Collision groups that don't collide don't touch either
+    /// (Workspace.TouchesUseCollisionGroups, off by default).
+    pub touches_use_groups: bool,
+    /// Touching part pairs whose groups don't collide (`group_touches`).
+    group_pairs: rustc_hash::FxHashSet<(Ref, Ref)>,
+    /// Whether any two groups don't collide, by `CollisionGroups::version`.
+    groups_blocked: Option<(u64, bool)>,
     /// Workspace.FallenPartsDestroyHeight (default -500): a moved part below it is reported in
-    /// `StepResult::fallen` (both solvers).
+    /// `StepResult::fallen` (both solvers). -infinity: nothing falls out.
     pub fallen_height: f32,
     pub steps: u64,
     /// Assemblies rebuilt by journal syncs (for the perf check).
@@ -2381,6 +2390,10 @@ impl Physics {
             air_density: mech::AIR_DENSITY_DEFAULT,
             global_wind: Vec3::ZERO,
             fallen_height: mech::FALLEN_PARTS_HEIGHT,
+            air_turbulence: 0.0,
+            touches_use_groups: false,
+            group_pairs: Default::default(),
+            groups_blocked: None,
             steps: 0,
             rebuilt: 0,
             movers: HashMap::default(),
@@ -2744,6 +2757,10 @@ impl Physics {
             air_density: mech::AIR_DENSITY_DEFAULT,
             global_wind: Vec3::ZERO,
             fallen_height: mech::FALLEN_PARTS_HEIGHT,
+            air_turbulence: 0.0,
+            touches_use_groups: false,
+            group_pairs: Default::default(),
+            groups_blocked: None,
             steps: 0,
             rebuilt: 0,
             movers: HashMap::default(),
@@ -5766,7 +5783,9 @@ impl Physics {
         }
         let base_rho = self.air_density;
         let wind = self.global_wind;
-        let has_wind = wind.length_squared() > 1e-8;
+        let gusts = self.air_turbulence;
+        let t = self.steps as f32 * h;
+        let has_wind = wind.length_squared() > 1e-8 || gusts > 0.0;
         let dt_max = (if self.studio.is_some() { 4.0 * h } else { h }).max(1.0 / 60.0);
 
         let mut pushes: Vec<(rp::RigidBodyHandle, Vec3, Vec3, bool)> = Vec::new();
@@ -5798,7 +5817,9 @@ impl Physics {
                 }
                 let r = p_xf.pos - st.com;
                 let v_part = st.v + st.w.cross(r);
-                let v_wind = if has_wind { wind * mech::wind_scale_at(p_xf.pos.y) } else { Vec3::ZERO };
+                let v_wind = if has_wind {
+                    (wind + mech::wind_turbulence(p_xf.pos, t, wind, gusts)) * mech::wind_scale_at(p_xf.pos.y)
+                } else { Vec3::ZERO };
                 let v_rel = v_part - v_wind;
                 let vr2 = v_rel.length_squared();
                 if vr2 < 1e-8 && st.w.length_squared() < 1e-8 {
@@ -6653,8 +6674,26 @@ impl Physics {
             self.world.gravity = rp::Vector::new(0.0, -g, 0.0);
         }
         let h = ws.and_then(|w| f32_of(doc.prop(w, "FallenPartsDestroyHeight"))).unwrap_or(mech::FALLEN_PARTS_HEIGHT);
-        // Studio clamps the property to -50 000 (it cannot be set lower).
-        self.fallen_height = if h.is_finite() { h.max(-50_000.0) } else { mech::FALLEN_PARTS_HEIGHT };
+        let on = !matches!(ws.and_then(|w| doc.prop(w, "FallHeightEnabled")), Some(Variant::Bool(false)));
+        self.fallen_height = if !on || h.is_nan() {
+            // (NaN: no height is below it, which places use to turn it off)
+            f32::NEG_INFINITY
+        } else if h == f32::INFINITY {
+            mech::FALLEN_PARTS_HEIGHT
+        } else {
+            h.max(mech::FALLEN_PARTS_HEIGHT_MIN)
+        };
+        // The bool is the documented setting; the newer RolloutState one is
+        // taken to decide where it isn't Default (an estimate: undocumented).
+        self.touches_use_groups = match ws.and_then(|w| enum_u32(doc.prop(w, "TouchEventsUseCollisionGroups"))) {
+            Some(1) => false,
+            Some(2) => true,
+            _ => matches!(ws.and_then(|w| doc.prop(w, "TouchesUseCollisionGroups")), Some(Variant::Bool(true))),
+        };
+        self.air_turbulence = ws
+            .and_then(|w| f32_of(doc.prop(w, "AirTurbulenceIntensity")))
+            .filter(|k| k.is_finite())
+            .map_or(0.0, |k| k.clamp(0.0, 1.0));
         self.fluid_forces = ws
             .and_then(|w| enum_u32(doc.prop(w, "FluidForces")))
             == Some(1);
@@ -7038,6 +7077,9 @@ impl Physics {
             if let (Some(ra), Some(rb)) = (self.by_collider.get(&a), self.by_collider.get(&b)) {
                 out.touches.push((*ra, *rb, started));
             }
+        }
+        if frame.stepped && !self.is_prediction() {
+            self.group_touches(&mut out.touches);
         }
         let cframe = ustr("CFrame");
         // UI and plugin edits can arrive while a step is running. Keep them
@@ -7484,6 +7526,62 @@ impl Physics {
             rp::InteractionTestMode::And,
         );
         GroupSnapshot { inner, default }
+    }
+
+    /// Touches between parts whose collision groups don't collide. The solver
+    /// never pairs those, but Touched fires for them like for a CanCollide =
+    /// false part, unless Workspace.TouchesUseCollisionGroups is on (Roblox's
+    /// reference: "By default, the value of this property is set to false").
+    /// Looks around the moving parts only, and only where something listens.
+    fn group_touches(&mut self, out: &mut Vec<(Ref, Ref, bool)>) {
+        let blocked = match self.groups.lock() {
+            Ok(g) => match self.groups_blocked {
+                Some((v, b)) if v == g.version => b,
+                _ => {
+                    let b = g.names().iter().any(|n| !g.uncollidable_with(n).is_empty());
+                    self.groups_blocked = Some((g.version, b));
+                    b
+                }
+            },
+            Err(_) => false,
+        };
+        let mut now = rustc_hash::FxHashSet::default();
+        if blocked && !self.touches_use_groups {
+            let world = &self.world;
+            let awake = |h: rp::RigidBodyHandle| world.bodies.get(h).is_some_and(|b| b.is_dynamic() && !b.is_sleeping());
+            let heard = |r: &Ref| self.touch_parts.as_ref().is_none_or(|set| set.contains(r));
+            let qp = world.query_pipeline();
+            let parts = &self.parts;
+            let loose = self.asms.values().flat_map(|a| a.parts.iter().filter_map(move |r| Some((a.body, *r, parts.get(r)?.collider))));
+            let characters = self.hums.by_model.values().flat_map(|h| h.parts.iter().map(move |p| (h.body, p.part, p.collider)));
+            for (body, r, handle) in loose.chain(characters).filter(|(body, ..)| awake(*body)) {
+                let Some(c) = world.colliders.get(handle) else { continue };
+                let (pose, groups) = (c.position(), c.collision_groups());
+                for (h, other) in qp.intersect_aabb_conservative(c.compute_aabb()) {
+                    if groups.test(other.collision_groups()) || other.parent() == Some(body) || self.link.proxy_colliders.contains(&h) {
+                        continue;
+                    }
+                    let Some(&o) = self.by_collider.get(&h).filter(|o| **o != r && (heard(&r) || heard(o))) else { continue };
+                    // (kept the way round it began, or two moving parts would swap)
+                    let pair = if self.group_pairs.contains(&(o, r)) { (o, r) } else { (r, o) };
+                    if !now.contains(&pair) && !now.contains(&(pair.1, pair.0))
+                        && qp.dispatcher.intersection_test(&pose.inv_mul(other.position()), c.shape(), other.shape()).is_ok_and(|hit| hit.intersecting)
+                    {
+                        now.insert(pair);
+                    }
+                }
+            }
+            // At rest nothing changes: such a pair goes on touching.
+            let still = |r: &Ref| {
+                self.parts.get(r).is_some_and(|p| p.asm.and_then(|a| self.asms.get(&a)).is_none_or(|a| !awake(a.body)))
+            };
+            now.extend(self.group_pairs.iter().filter(|(a, b)| still(a) && still(b)));
+        } else if self.group_pairs.is_empty() {
+            return;
+        }
+        out.extend(now.difference(&self.group_pairs).map(|&(a, b)| (a, b, true)));
+        out.extend(self.group_pairs.difference(&now).map(|&(a, b)| (a, b, false)));
+        self.group_pairs = now;
     }
 
     /// A part's interaction groups from its CollisionGroup.
@@ -11453,6 +11551,25 @@ mod tests {
             assert_eq!(again, got);
         }
         assert!(seen > 100, "{seen} pairs");
+        // Groups that don't collide: still touching, unless
+        // Workspace.TouchesUseCollisionGroups says not to.
+        {
+            let mut g = p.groups.lock().unwrap();
+            g.register("Ghosts").unwrap();
+            g.set_collidable("Ghosts", "Default", false);
+        }
+        let bits: Vec<Ref> = doc.dom.descendants_of(ws).filter(|i| i.name == "Bit").map(|i| i.referent()).collect();
+        for r in bits {
+            doc.set_prop_live(r, "CollisionGroup".into(), Variant::String("Ghosts".into()));
+        }
+        let touches_bits = |p: &mut Physics, doc: &Document| {
+            p.humanoid_touching(model).iter().any(|(_, r)| doc.dom.get_by_ref(*r).is_some_and(|i| i.name == "Bit"))
+        };
+        run(&mut p, &mut doc, 1);
+        assert!(touches_bits(&mut p, &doc));
+        doc.set_prop_live(ws, "TouchesUseCollisionGroups".into(), Variant::Bool(true));
+        run(&mut p, &mut doc, 1);
+        assert!(!touches_bits(&mut p, &doc));
     }
 
     /// Place B's spawn Teleporter: a LocalScript turns a 1×1×1 part at the
@@ -13448,6 +13565,91 @@ mod tests {
             phys.jump_ceiling(Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY, Vec3::new(2.0, 2.0, 1.0), Some(1.2), &own),
             "actual overhead ceiling must still block jump takeoff"
         );
+    }
+
+    /// Workspace.TouchesUseCollisionGroups: off (the default) parts whose
+    /// groups don't collide still touch, on they don't.
+    #[test]
+    fn parts_in_groups_that_do_not_collide_touch_unless_told_not_to() {
+        for (props, want) in [
+            (vec![], true),
+            (vec![("TouchesUseCollisionGroups", Variant::Bool(true))], false),
+            (vec![("TouchEventsUseCollisionGroups", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)))], false),
+        ] {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            for (name, v) in props {
+                doc.set_prop_live(ws, name.into(), v);
+            }
+            let gate = doc.dom.insert(ws, part("Gate", Vec3::new(0.0, 60.0, 0.0), true).with_property("CollisionGroup", "Ghosts"));
+            let ball = doc.dom.insert(ws, part("Ball", Vec3::new(0.0, 64.0, 0.0), false));
+            let mut p = Physics::new(&mut doc);
+            {
+                let mut g = p.groups.lock().unwrap();
+                g.register("Ghosts").unwrap();
+                g.set_collidable("Ghosts", "Default", false);
+            }
+            let mut edges = Vec::new();
+            for _ in 0..60 {
+                p.sync(&mut doc);
+                let out = p.step(&mut doc, 1.0 / 60.0);
+                edges.extend(out.touches.iter().filter(|(a, b, _)| [*a, *b].contains(&gate) && [*a, *b].contains(&ball)).map(|t| t.2));
+            }
+            assert!(pos_of(&doc, ball).y < 50.0, "it falls through");
+            assert_eq!(edges, if want { vec![true, false] } else { vec![] });
+        }
+    }
+
+    /// FallHeightEnabled off, or a NaN height, keeps falling parts.
+    #[test]
+    fn the_fall_height_can_be_turned_off() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let mut p = Physics::new(&mut doc);
+        let mut height = |doc: &mut Document, on: bool, h: f32| {
+            doc.set_prop_live(ws, "FallHeightEnabled".into(), Variant::Bool(on));
+            doc.set_prop_live(ws, "FallenPartsDestroyHeight".into(), Variant::Float32(h));
+            p.sync_gravity(doc);
+            p.fallen_height
+        };
+        assert_eq!(height(&mut doc, true, -100.0), -100.0);
+        assert_eq!(height(&mut doc, true, f32::NEG_INFINITY), -50_000.0);
+        assert_eq!(height(&mut doc, true, f32::NAN), f32::NEG_INFINITY);
+        assert_eq!(height(&mut doc, false, -100.0), f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn air_turbulence_shakes_parts_without_wind_and_averages_out() {
+        let mean = |wind: Vec3, k: f32| {
+            let (mut sum, mut sq, n) = (Vec3::ZERO, Vec3::ZERO, 40_000);
+            for i in 0..n {
+                let v = mech::wind_turbulence(Vec3::new(3.0, 20.0, -7.0), i as f32 * 0.05, wind, k);
+                sum += v;
+                sq += v * v;
+            }
+            (sum / n as f32, (sq / n as f32).powf(0.5))
+        };
+        let (avg, rms) = mean(Vec3::new(30.0, 0.0, 40.0), 0.5);
+        assert!(avg.length() < 1.0 && (rms - 25.0).abs().max_element() < 1.0, "{avg} {rms}");
+        let (calm, strong) = (mean(Vec3::ZERO, 0.3), mean(Vec3::ZERO, 1.0));
+        assert!(calm.0.length() < 0.2 && strong.0.length() < 1.0 && strong.1.x > 8.0 * calm.1.x, "{calm:?} {strong:?}");
+        assert_eq!(mech::wind_turbulence(Vec3::ONE, 1.0, Vec3::X, 0.0), Vec3::ZERO);
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.set_prop_live(ws, "Gravity".into(), Variant::Float32(0.0));
+        doc.set_prop_live(ws, "FluidForces".into(), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)));
+        doc.set_prop_live(ws, "AirDensity".into(), Variant::Float32(0.005));
+        doc.set_prop_live(ws, "AirTurbulenceIntensity".into(), Variant::Float32(1.0));
+        let from = Vec3::new(0.0, 20.0, 0.0);
+        let sail = doc.dom.insert(ws, part("Sail", from, false).with_property("EnableFluidForces", true).with_property("Size", Vector3::new(1.0, 8.0, 8.0)));
+        let mut p = Physics::new(&mut doc);
+        for _ in 0..60 {
+            p.sync(&mut doc);
+            p.step(&mut doc, 1.0 / 60.0);
+        }
+        let moved = (pos_of(&doc, sail) - from).length();
+        assert!(moved > 0.05 && moved < 30.0, "{moved}");
     }
 
     #[test]

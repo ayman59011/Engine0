@@ -228,6 +228,12 @@ fn link_constraints(d: &Document, scope: Ref, links: &[Link]) -> Vec<Option<Join
     if scope.is_none() || !d.exists(scope) {
         return out;
     }
+    // Workspace.IKControlConstraintSupport: Default is Enabled; Disabled,
+    // "IKControls ignore physics constraints" (Roblox's reference).
+    let support = d.workspace().and_then(|ws| rustudio_render::scene::enum_u32(d.prop(ws, "IKControlConstraintSupport")));
+    if support == Some(1) {
+        return out;
+    }
     for i in d.dom.descendants_of(scope) {
         let cls = i.class.as_str();
         if cls != "BallSocketConstraint" && cls != "HingeConstraint" {

@@ -3111,6 +3111,7 @@ impl Physics {
     /// The character's current part pairs (Touched, seats). The small contact
     /// margin keeps a resting collision alive when the solver separates its shapes.
     pub fn humanoid_touching(&mut self, model: Ref) -> HashSet<(Ref, Ref)> {
+        let by_groups = self.touches_use_groups;
         let Hums { by_model, touch_memo, touch_call, .. } = &mut self.hums;
         let Some(h) = by_model.get(&model) else { return HashSet::default() };
         *touch_call += 1;
@@ -3128,7 +3129,7 @@ impl Physics {
             // What overlaps the part's AABB grown by 0.1 (the probe box, by
             // its own AABB as `intersect_shape` reads it)…
             for (hd, other) in qp.intersect_aabb_conservative(rapier3d::parry::shape::Shape::compute_aabb(&probe, &centre)) {
-                if own.contains(&hd) {
+                if own.contains(&hd) || (by_groups && !c.collision_groups().test(other.collision_groups())) {
                     continue;
                 }
                 let poses = [pose_bits(c.position()), pose_bits(other.position())];
