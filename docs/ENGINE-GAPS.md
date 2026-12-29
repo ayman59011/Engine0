@@ -514,7 +514,15 @@ Closed with it:
 
 - **ParticleEmitter Detail & Warp** (DetailEnabled … AlphaErosion): read
   their Studio defaults, refuse a value of another DataType, cast a bool,
-  and go with a Clone (stub writes are copied).
+  and go with a Clone. They are document properties now (saved, and shown in
+  Properties), and the renderer draws them: the detail texture over the
+  base, the warp texture's red / green moving both, erosion taking low
+  alphas first (`Layers` in effects.rs, `fs_fx_layered` in world_gui.rs).
+  Roblox's announcement of the beta gives the rules and the 0.1 UV scale.
+  Estimated, as nothing published says: the detail's blend (a product), the
+  erosion's curve, what the scroll speeds are per (a second), and that a
+  flipbook's warp stays inside its frame. Compare with Studio when someone
+  can. ParticleEmitter2D's own copies of these properties are still stubs.
 - **HandleAdornment.DoubleSided**, **Humanoid.UsesAvatarCollider**, the
   0.748 capability changes (REE `capability_0748`), the Player members the
   runtime used to add by hand (AgeChecked, DeviceTrustLevel,

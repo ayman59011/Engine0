@@ -27,7 +27,7 @@ use rustudio_core::doc::{self, Document};
 use rustudio_core::math::Xform;
 use rustudio_core::mech;
 use crate::scene::{content_string, enum_u32, f32_of, vec3_of, xform_of};
-use crate::world_gui::{FxFrame, FxLook, FxParticle, FxVertex};
+use crate::world_gui::{FxFrame, FxLayered, FxLook, FxParticle, FxVertex};
 
 #[path = "effects_constraints.rs"]
 mod constraints;
@@ -477,6 +477,20 @@ impl Seq {
         }
         v(k.len() - 1)
     }
+
+    /// The integral of `at` from 0 to `t`.
+    fn area(&self, t: f32, r: f32) -> f32 {
+        let (mut sum, mut from) = (0.0, 0.0);
+        for end in self.0.iter().map(|k| k.0.min(t)).chain([t]) {
+            if end > from {
+                // (a jump's far side: `at` gives a keypoint's own near one)
+                let step = (end - from) * 1e-3;
+                sum += (self.at(from + step, r) + self.at(end - step, r)) * 0.5 * (end - from);
+                from = end;
+            }
+        }
+        sum
+    }
 }
 
 /// A ColorSequence (time, rgb 0..1).
@@ -844,6 +858,99 @@ struct EmitterCfg {
     spawn_box: Option<Vec3>,
     /// Local position offset relative to the host transform.
     local_offset: Vec3,
+    /// Detail and warp textures and AlphaErosion (None: none of them acts).
+    layers: Option<Box<Layers>>,
+}
+
+/// ParticleEmitter's Detail and Warp textures and AlphaErosion.
+#[derive(Clone)]
+struct Layers {
+    detail: Option<Layer>,
+    warp: Option<Layer>,
+    base_strength: Seq,
+    detail_strength: Seq,
+    erosion: Seq,
+}
+
+/// One of the two textures laid over a particle: DetailSize, DetailSquash …
+/// or WarpSize, WarpSquash …
+#[derive(Clone)]
+struct Layer {
+    texture: String,
+    size: Seq,
+    squash: Seq,
+    rotation: (f32, f32),
+    rot_speed: (f32, f32),
+    scroll: [Seq; 2],
+}
+
+impl Layer {
+    /// A layer draws when it is enabled and its Content isn't empty
+    /// (Roblox's announcement of the beta).
+    fn read(d: &Document, r: Ref, prefix: &str) -> Option<Layer> {
+        let name = |k: &str| format!("{prefix}{k}");
+        if !flag(d, r, &name("Enabled"), false) {
+            return None;
+        }
+        Some(Layer {
+            texture: content_string(d.prop(r, &name("Content")))?,
+            size: Seq::read(d.prop(r, &name("Size")), 1.0),
+            squash: Seq::read(d.prop(r, &name("Squash")), 0.0),
+            rotation: range(d.prop(r, &name("Rotation")), 0.0),
+            rot_speed: range(d.prop(r, &name("RotSpeed")), 0.0),
+            scroll: ["ScrollSpeedX", "ScrollSpeedY"].map(|k| Seq::read(d.prop(r, &name(k)), 0.0)),
+        })
+    }
+
+    /// Where the texture lies on `p`'s quad at `t` of its life: 1 / size and
+    /// UV scroll (FxLayered::detail), and the angle in radians. Squash and
+    /// angle go as the particle's own. The scroll speeds are UVs a second
+    /// summed over the life so far (the announcement: "integrated smoothly
+    /// over each particle's lifetime"; the second is an estimate). `salt`
+    /// tells the two layers' random picks apart.
+    fn place(&self, p: &Particle, t: f32, salt: u32) -> ([f32; 4], f32) {
+        let env = |i: u32| particle_rank(p.seed ^ xorshift32(salt + i)) * 2.0 - 1.0;
+        let pick = |r: (f32, f32), i: u32| r.0 + (r.1 - r.0) * (env(i) + 1.0) * 0.5;
+        let size = self.size.at(t, env(1));
+        let s = self.squash.at(t, env(2));
+        let (sx, sy) = if s <= 0.0 { (1.0 - s, 1.0 / (1.0 - s)) } else { (1.0 / (1.0 + s), 1.0 + s) };
+        let inv = |k: f32| 1.0 / (size * k).max(mech::FX_LAYER_MIN_SIZE);
+        let scroll = |i: usize| (self.scroll[i].area(t, env(3 + i as u32)) * p.life).rem_euclid(1.0);
+        let angle = pick(self.rotation, 5) + pick(self.rot_speed, 6) * (p.life - p.age);
+        ([inv(sx), inv(sy), scroll(0), scroll(1)], angle.to_radians())
+    }
+}
+
+impl Layers {
+    fn read(d: &Document, r: Ref) -> Option<Box<Layers>> {
+        let (detail, warp) = (Layer::read(d, r, "Detail"), Layer::read(d, r, "Warp"));
+        let erosion = Seq::read(d.prop(r, "AlphaErosion"), 0.0);
+        let erodes = erosion.0.iter().any(|k| k.1 != 0.0 || k.2 != 0.0);
+        (detail.is_some() || warp.is_some() || erodes).then(|| {
+            Box::new(Layers {
+                detail,
+                warp,
+                base_strength: Seq::read(d.prop(r, "BaseWarpStrength"), 1.0),
+                detail_strength: Seq::read(d.prop(r, "DetailWarpStrength"), 1.0),
+                erosion,
+            })
+        })
+    }
+
+    /// `out` as the layered pass draws it. `warped`: the warp texture is here.
+    fn lay(&self, out: FxParticle, p: &Particle, t: f32, warped: bool) -> FxLayered {
+        const NONE: ([f32; 4], f32) = ([1.0, 1.0, 0.0, 0.0], 0.0);
+        let (detail, a) = self.detail.as_ref().map_or(NONE, |l| l.place(p, t, 0x100));
+        let (warp, b) = self.warp.as_ref().map_or(NONE, |l| l.place(p, t, 0x200));
+        let env = |i: u32| particle_rank(p.seed ^ xorshift32(0x300 + i)) * 2.0 - 1.0;
+        let uvs = |s: &Seq, i: u32| {
+            let k = if warped { s.at(t, env(i)) * mech::FX_WARP_UV } else { 0.0 };
+            u32::from(half::f16::from_f32(k).to_bits())
+        };
+        let erosion = self.erosion.at(t, env(3)).clamp(0.0, 1.0);
+        let strengths = uvs(&self.base_strength, 1) | uvs(&self.detail_strength, 2) << 16;
+        FxLayered { particle: out, detail, warp, packed: [a.to_bits(), b.to_bits(), strengths, erosion.to_bits()] }
+    }
 }
 
 fn emitter_cfg(d: &Document, r: Ref) -> EmitterCfg {
@@ -905,6 +1012,7 @@ fn emitter_cfg(d: &Document, r: Ref) -> EmitterCfg {
         soft: true,
         spawn_box: None,
         local_offset: Vec3::ZERO,
+        layers: Layers::read(d, r),
     }
 }
 
@@ -1465,6 +1573,7 @@ fn forcefield_cfgs(d: &Document, r: Ref) -> [EmitterCfg; 3] {
         soft: false,
         spawn_box: Some(Vec3::ZERO),
         local_offset: Vec3::ZERO,
+        layers: None,
     };
 
     // Layer 0: Swirling horizontal vortex discs rising from the lower body.
@@ -2199,6 +2308,8 @@ fn xorshift32(mut v: u32) -> u32 {
 enum Geom {
     Strip(Vec<FxVertex>, Vec<u32>),
     Particles(Vec<FxParticle>),
+    /// With the detail and warp textures (default: none).
+    Layered(Vec<FxLayered>, [TextureId; 2]),
     Sparkles(Vec<FxParticle>),
     CurveAdd(Vec<FxParticle>),
     CurveCrazy(Vec<FxParticle>),
@@ -2484,6 +2595,7 @@ fn particles_build(
     hi: Vec3,
     lambda: f32,
     budget: &mut usize,
+    layer_tex: [TextureId; 2],
 ) -> Option<Draw> {
     if cands.is_empty() || *budget == 0 {
         return None;
@@ -2549,6 +2661,7 @@ fn particles_build(
     };
     let glass = view.glass_ids(xf.pos, radius + (xf.pos - centre).length(), host);
     let mut out = Vec::with_capacity(slice.len().min(*budget));
+    let mut layered = Vec::new();
     for cand in slice.iter() {
         if *budget == 0 {
             break;
@@ -2707,7 +2820,7 @@ fn particles_build(
         // (Sparkles and ForceField emitters have `soft = false`).
         let soft = if c.orientation == 0 && c.soft { 1.0 / half_x.max(1e-3) } else { 0.0 };
         // The quad's corners: centre ± e1 ± e2 (ParticleCustomVS).
-        out.push(FxParticle {
+        let quad = FxParticle {
             centre: center.to_array(),
             zoffset: c.zoffset,
             e1: (ax * m[0] + ay * m[2]).to_array(),
@@ -2721,10 +2834,14 @@ fn particles_build(
             look: p_look,
             check,
             glass,
-        });
+        };
+        match &c.layers {
+            Some(l) => layered.push(l.lay(quad, p, t, layer_tex[1] != TextureId::default())),
+            None => out.push(quad),
+        }
         *budget -= 1;
     }
-    if out.is_empty() {
+    if out.is_empty() && layered.is_empty() {
         return None;
     }
     let geom = match c.shader {
@@ -2732,6 +2849,7 @@ fn particles_build(
         ParticleShader::CurveAdd | ParticleShader::CurveAddOne => Geom::CurveAdd(out),
         ParticleShader::CurveGlow => Geom::CurveCrazy(out),
         ParticleShader::CurveModulate => Geom::CurveModulate(out),
+        ParticleShader::Custom if !layered.is_empty() => Geom::Layered(layered, layer_tex),
         ParticleShader::Custom => Geom::Particles(out),
     };
     // Studio 0.750: sort the emitter by its world origin,
@@ -2751,7 +2869,7 @@ fn particles_draw(
 ) -> Option<Draw> {
     let mut cands = Vec::new();
     let prep = particles_prepare(c, st, xf, view, &mut cands)?;
-    particles_build(c, st, xf, view, tex, &mut cands[prep.start..prep.end], prep.lo, prep.hi, f32::INFINITY, budget)
+    particles_build(c, st, xf, view, tex, &mut cands[prep.start..prep.end], prep.lo, prep.hi, f32::INFINITY, budget, Default::default())
 }
 
 /// A strip of (point, side half-vector, t along, u) rows as triangles;
@@ -4024,6 +4142,10 @@ impl Effects {
                 batch.prep.hi,
                 lambda,
                 &mut budget,
+                // (one that is still loading or failed: the particle without it)
+                c.layers.as_ref().map_or(Default::default(), |l| {
+                    [&l.detail, &l.warp].map(|l| l.as_ref().and_then(|l| texture(&l.texture)).unwrap_or_default())
+                }),
             ) {
                 dr.source = batch.source;
                 dr.order = batch.order;
@@ -4070,6 +4192,7 @@ impl Effects {
             match dr.geom {
                 Geom::Strip(v, i) => out.push_strip(dr.texture, dr.wrap, &v, &i),
                 Geom::Particles(p) => out.push_particles(dr.texture, &p),
+                Geom::Layered(p, layers) => out.push_layered(dr.texture, layers, &p),
                 Geom::Sparkles(p) => out.push_sparkles(dr.texture, &p),
                 Geom::CurveAdd(p) => out.push_curve_add(dr.texture, &p),
                 Geom::CurveCrazy(p) => out.push_curve_crazy(dr.texture, &p),
@@ -4952,6 +5075,7 @@ mod tests {
             modulate: Vec3::ONE,
             spawn_box: None,
             local_offset: Vec3::ZERO,
+            layers: None,
             soft: false,
             look: Look { influence: 0.0, brightness: 1.0, emission: 0.0, alpha: 1.0 },
         }
@@ -4995,6 +5119,54 @@ mod texture_tests {
         assert_eq!(texture_of(&d, cleared), None);
         let twin = d.dom.insert(ws, InstanceBuilder::new("ParticleEmitter").with_property("TextureContent", Content::from_uri("rbxassetid://9")));
         assert_eq!(texture_of(&d, twin).as_deref(), Some("rbxassetid://9"));
+    }
+
+    #[test]
+    fn detail_warp_and_erosion_reach_the_gpu() {
+        use rbx_dom_weak::types::{NumberRange, NumberSequence, NumberSequenceKeypoint};
+        let seq = |k: &[(f32, f32)]| NumberSequence {
+            keypoints: k.iter().map(|&(t, v)| NumberSequenceKeypoint::new(t, v, 0.0)).collect(),
+        };
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        // Off by default, whatever the textures say.
+        let plain = d.dom.insert(ws, InstanceBuilder::new("ParticleEmitter").with_property("DetailSize", seq(&[(0.0, 2.0), (1.0, 2.0)])));
+        assert!(emitter_cfg(&d, plain).layers.is_none());
+        // Enabled without a Content: no layer.
+        let empty = d.dom.insert(ws, InstanceBuilder::new("ParticleEmitter").with_property("WarpEnabled", true).with_property("WarpContent", Content::none()));
+        assert!(emitter_cfg(&d, empty).layers.is_none());
+
+        let e = d.dom.insert(ws, InstanceBuilder::new("ParticleEmitter")
+            .with_property("DetailEnabled", true)
+            .with_property("DetailContent", Content::from_uri("rbxassetid://7"))
+            .with_property("DetailSize", seq(&[(0.0, 2.0), (1.0, 2.0)]))
+            .with_property("DetailSquash", seq(&[(0.0, 1.0), (1.0, 1.0)]))
+            .with_property("DetailRotation", NumberRange::new(90.0, 90.0))
+            .with_property("DetailScrollSpeedX", seq(&[(0.0, 0.0), (1.0, 0.4)]))
+            .with_property("WarpEnabled", true)
+            .with_property("BaseWarpStrength", seq(&[(0.0, 2.0), (1.0, 2.0)]))
+            .with_property("AlphaErosion", seq(&[(0.0, 0.0), (1.0, 1.0)])));
+        let layers = emitter_cfg(&d, e).layers.expect("layers");
+        assert_eq!(layers.detail.as_ref().unwrap().texture, "rbxassetid://7");
+        // (a new emitter's own warp texture)
+        assert_eq!(layers.warp.as_ref().unwrap().texture, "rbxassetid://109051681185542");
+        let p = Particle {
+            pos: Vec3::ZERO, vel: Vec3::ZERO, axes: Quat::IDENTITY, age: 2.0, life: 4.0,
+            rot: 0.0, spin: 0.0, env: [0.0; 3], frame0: 0.0, fps: 0.0, seed: 9,
+        };
+        let out = layers.lay(FxParticle::default(), &p, 0.5, true);
+        // Size 2 squashed by 1 is 1 wide and 4 high. The scroll so far: the
+        // area under 0 → 0.4 up to half its life (0.05) over 4 s.
+        for (got, want) in out.detail.iter().zip([1.0, 0.25, 0.2, 0.0]) {
+            assert!((got - want).abs() < 1e-5, "{:?}", out.detail);
+        }
+        assert!((f32::from_bits(out.packed[0]) - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        let uvs = |bits: u32| half::f16::from_bits(bits as u16).to_f32();
+        // (strength 1 is 0.1 UVs)
+        assert!((uvs(out.packed[2]) - 0.2).abs() < 1e-3 && (uvs(out.packed[2] >> 16) - 0.1).abs() < 1e-3);
+        assert_eq!(f32::from_bits(out.packed[3]), 0.5);
+        // While the warp texture loads nothing is moved.
+        assert_eq!(layers.lay(FxParticle::default(), &p, 0.5, false).packed[2], 0);
     }
 
     #[test]

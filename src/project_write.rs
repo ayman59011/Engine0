@@ -854,9 +854,9 @@ mod tests {
             r#"{"name":"T","tree":{"$className":"DataModel","ReplicatedStorage":{"Fx":{"$path":"src"}}}}"#,
         )
         .unwrap();
-        // ParticleEmitter.WarpEnabled is in the API dump, not in the database.
+        // ParticleEmitter.LaterFlag is in no database.
         let model = r#"<roblox version="4"><Item class="ParticleEmitter" referent="A"><Properties>
-            <string name="Name">Fire</string><bool name="WarpEnabled">true</bool>
+            <string name="Name">Fire</string><bool name="LaterFlag">true</bool>
             <float name="Drag">1</float></Properties>
             <Item class="NotYetKnown" referent="B"><Properties>
             <string name="Name">Later</string><int name="Count">7</int></Properties></Item></Item></roblox>"#;
@@ -869,7 +869,7 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(text.contains(r#"<float name="Drag">3</float>"#), "{text}");
-        assert!(text.contains(r#"<bool name="WarpEnabled">true</bool>"#), "{text}");
+        assert!(text.contains(r#"<bool name="LaterFlag">true</bool>"#), "{text}");
         assert!(text.contains(r#"<int name="Count">7</int>"#), "{text}");
     }
 

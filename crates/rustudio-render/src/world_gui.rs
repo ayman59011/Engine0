@@ -113,6 +113,22 @@ pub struct FxParticle {
     pub glass: [u32; 2],
 }
 
+/// A particle with ParticleEmitter's Detail, Warp or AlphaErosion: the
+/// particle, and where on its quad the two textures lie.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct FxLayered {
+    pub particle: FxParticle,
+    /// The detail texture: 1 / its size (x, y) and its UV scroll.
+    pub detail: [f32; 4],
+    /// The warp texture's, the same.
+    pub warp: [f32; 4],
+    /// Both textures' angles (radians, f32 bits), BaseWarpStrength and
+    /// DetailWarpStrength in UVs (two f16), AlphaErosion (f32 bits). Packed,
+    /// as WebGL2 has 16 vertex attributes and FxParticle takes 13.
+    pub packed: [u32; 4],
+}
+
 /// A see-through part effects behind it are dimmed by (effects::Glass):
 /// its rotation's columns with the half size in w, and its position with
 /// the opacity in w.
@@ -137,6 +153,8 @@ pub enum FxKind {
     CurveAdd,
     CurveCrazy,
     CurveModulate,
+    /// `FxFrame::layered`: particles with a detail or warp texture, or eroded.
+    Layered,
 }
 
 /// One draw of effects, far to near: a texture and a range of `FxFrame`'s
@@ -149,6 +167,8 @@ pub struct FxDraw {
     pub kind: FxKind,
     pub start: u32,
     pub end: u32,
+    /// The detail and warp textures of a `Layered` draw (default: none).
+    pub layers: [egui::TextureId; 2],
 }
 
 /// The frame's particles, beams and trails (effects.rs), and what the GPU
@@ -173,6 +193,7 @@ pub struct FxFrame {
     pub lit_beams: bool,
     pub indices: Vec<u32>,
     pub particles: Vec<FxParticle>,
+    pub layered: Vec<FxLayered>,
     /// Source effect `Ref` for each entry in `particles` (1:1 when populated by `Effects::frame`).
     pub particle_sources: Vec<rbx_dom_weak::types::Ref>,
     /// Source effect `Ref` and `(start_index, end_index)` into `indices` for each drawn strip.
@@ -193,6 +214,7 @@ impl FxFrame {
         self.lit_beams = false;
         self.indices.clear();
         self.particles.clear();
+        self.layered.clear();
         self.particle_sources.clear();
         self.strip_sources.clear();
     }
@@ -206,21 +228,28 @@ impl FxFrame {
         self.strips.extend_from_slice(vertices);
         let start = self.indices.len() as u32;
         self.indices.extend(indices.iter().map(|i| base + i));
-        self.join(FxDraw { depth: self.sort_depth, texture, wrap, kind: FxKind::Strip, start, end: self.indices.len() as u32 });
+        self.join(FxDraw { depth: self.sort_depth, texture, wrap, kind: FxKind::Strip, start, end: self.indices.len() as u32, layers: Default::default() });
     }
 
     /// Appends particles (one draw, joined like `push_strip`).
     pub fn push_particles(&mut self, texture: egui::TextureId, particles: &[FxParticle]) {
         let start = self.particles.len() as u32;
         self.particles.extend_from_slice(particles);
-        self.join(FxDraw { depth: self.sort_depth, texture, wrap: false, kind: FxKind::Particles, start, end: self.particles.len() as u32 });
+        self.join(FxDraw { depth: self.sort_depth, texture, wrap: false, kind: FxKind::Particles, start, end: self.particles.len() as u32, layers: Default::default() });
+    }
+
+    /// Appends particles drawn with a detail and a warp texture.
+    pub fn push_layered(&mut self, texture: egui::TextureId, layers: [egui::TextureId; 2], particles: &[FxLayered]) {
+        let start = self.layered.len() as u32;
+        self.layered.extend_from_slice(particles);
+        self.join(FxDraw { depth: self.sort_depth, texture, wrap: false, kind: FxKind::Layered, start, end: self.layered.len() as u32, layers });
     }
 
     /// Appends legacy Sparkles particles (ParticleCurveCrazySparklesFS).
     pub fn push_sparkles(&mut self, texture: egui::TextureId, particles: &[FxParticle]) {
         let start = self.particles.len() as u32;
         self.particles.extend_from_slice(particles);
-        self.join(FxDraw { depth: self.sort_depth, texture, wrap: false, kind: FxKind::Sparkles, start, end: self.particles.len() as u32 });
+        self.join(FxDraw { depth: self.sort_depth, texture, wrap: false, kind: FxKind::Sparkles, start, end: self.particles.len() as u32, layers: Default::default() });
     }
 
     /// Appends legacy additive curve particles (ParticleCurveAddFS:
@@ -228,7 +257,7 @@ impl FxFrame {
     pub fn push_curve_add(&mut self, texture: egui::TextureId, particles: &[FxParticle]) {
         let start = self.particles.len() as u32;
         self.particles.extend_from_slice(particles);
-        self.join(FxDraw { depth: self.sort_depth, texture, wrap: false, kind: FxKind::CurveAdd, start, end: self.particles.len() as u32 });
+        self.join(FxDraw { depth: self.sort_depth, texture, wrap: false, kind: FxKind::CurveAdd, start, end: self.particles.len() as u32, layers: Default::default() });
     }
 
     /// Appends legacy premultiplied curve particles (ParticleCurveCrazyFS:
@@ -236,7 +265,7 @@ impl FxFrame {
     pub fn push_curve_crazy(&mut self, texture: egui::TextureId, particles: &[FxParticle]) {
         let start = self.particles.len() as u32;
         self.particles.extend_from_slice(particles);
-        self.join(FxDraw { depth: self.sort_depth, texture, wrap: false, kind: FxKind::CurveCrazy, start, end: self.particles.len() as u32 });
+        self.join(FxDraw { depth: self.sort_depth, texture, wrap: false, kind: FxKind::CurveCrazy, start, end: self.particles.len() as u32, layers: Default::default() });
     }
 
     /// Appends legacy lit modulated curve particles (ParticleCurveModulateFS:
@@ -244,7 +273,7 @@ impl FxFrame {
     pub fn push_curve_modulate(&mut self, texture: egui::TextureId, particles: &[FxParticle]) {
         let start = self.particles.len() as u32;
         self.particles.extend_from_slice(particles);
-        self.join(FxDraw { depth: self.sort_depth, texture, wrap: false, kind: FxKind::CurveModulate, start, end: self.particles.len() as u32 });
+        self.join(FxDraw { depth: self.sort_depth, texture, wrap: false, kind: FxKind::CurveModulate, start, end: self.particles.len() as u32, layers: Default::default() });
     }
 
     /// Both lists are already far to near. Keep each effect intact, merging
@@ -255,7 +284,7 @@ impl FxFrame {
             (base + at as u32, draw)
         }).collect();
         sorted.dedup_by(|(at, d), (prev, l)| {
-            if at == prev && l.texture == d.texture && l.wrap == d.wrap && l.kind == d.kind && l.end == d.start {
+            if at == prev && l.texture == d.texture && l.wrap == d.wrap && l.kind == d.kind && l.layers == d.layers && l.end == d.start {
                 l.end = d.end;
                 true
             } else {
@@ -270,7 +299,7 @@ impl FxFrame {
             return;
         }
         if let Some(l) = self.draws.last_mut() {
-            if l.depth == d.depth && l.texture == d.texture && l.wrap == d.wrap && l.kind == d.kind && l.end == d.start {
+            if l.depth == d.depth && l.texture == d.texture && l.wrap == d.wrap && l.kind == d.kind && l.layers == d.layers && l.end == d.start {
                 l.end = d.end;
                 return;
             }
@@ -968,6 +997,10 @@ struct ParticleIn {
 // centre FX_LIGHT_TOWARD_CAMERA toward the camera (ParticleLightingVS).
 @vertex
 fn vs_particle(v: ParticleIn, @builtin(vertex_index) vi: u32) -> VOut {
+    return particle_vertex(v, vi);
+}
+
+fn particle_vertex(v: ParticleIn, vi: u32) -> VOut {
     var o: VOut;
     var corners = array<u32, 6>(0u, 1u, 2u, 0u, 2u, 3u);
     let k = corners[vi];
@@ -1008,6 +1041,93 @@ fn vs_particle(v: ParticleIn, @builtin(vertex_index) vi: u32) -> VOut {
         o.light = vec3<f32>(v.look.x);
     }
     fx_checked(&o, o.light * t, v.check);
+    return o;
+}
+
+// A particle with a detail or a warp texture, or AlphaErosion (FxLayered).
+struct LayeredIn {
+    @location(0) centre: vec3<f32>,
+    @location(1) zoffset: f32,
+    @location(2) e1: vec3<f32>,
+    @location(3) soft: f32,
+    @location(4) e2: vec3<f32>,
+    @location(5) blend: f32,
+    @location(6) uv0: vec2<f32>,
+    @location(7) uv1: vec2<f32>,
+    @location(8) cell: vec2<f32>,
+    @location(9) color: vec4<f32>,
+    @location(11) look: vec4<f32>,
+    @location(12) check: vec3<f32>,
+    @location(13) glass: vec2<u32>,
+    @location(10) detail: vec4<f32>,
+    @location(14) warp: vec4<f32>,
+    @location(15) packed: vec4<u32>,
+};
+struct LayeredOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) light: vec3<f32>,
+    @location(3) dist: f32,
+    @location(4) @interpolate(flat) alpha_mul: f32,
+    @location(5) @interpolate(flat) blend: f32,
+    @location(6) @interpolate(flat) soft: vec2<f32>,
+    @location(7) vw: f32,
+    // The flipbook frame's and the next one's top-left UV.
+    @location(8) @interpolate(flat) frames: vec4<f32>,
+    @location(9) @interpolate(flat) cell: vec2<f32>,
+    // The detail texture's UV and the warp texture's.
+    @location(10) layer_uv: vec4<f32>,
+    // How far the warp moves the base texture and the detail (UVs), and
+    // AlphaErosion.
+    @location(11) @interpolate(flat) layer: vec3<f32>,
+};
+
+// A texture laid over the quad as the particle's own image is: turned by
+// `angle`, 1 / place.xy as large as the quad about its centre, scrolled.
+fn layer_place(corner: vec2<f32>, place: vec4<f32>, angle: f32) -> vec2<f32> {
+    let c = cos(angle);
+    let s = sin(angle);
+    let q = vec2<f32>(corner.x * c + corner.y * s, corner.y * c - corner.x * s) * place.xy;
+    return vec2<f32>(0.5 + q.x * 0.5, 0.5 - q.y * 0.5) + place.zw;
+}
+
+@vertex
+fn vs_layered(v: LayeredIn, @builtin(vertex_index) vi: u32) -> LayeredOut {
+    var p: ParticleIn;
+    p.centre = v.centre;
+    p.zoffset = v.zoffset;
+    p.e1 = v.e1;
+    p.soft = v.soft;
+    p.e2 = v.e2;
+    p.blend = v.blend;
+    // (the corner alone: the fragment warps it before it picks the frame)
+    p.uv0 = vec2<f32>(0.0);
+    p.uv1 = vec2<f32>(0.0);
+    p.cell = vec2<f32>(1.0);
+    p.color = v.color;
+    p.look = v.look;
+    p.check = v.check;
+    p.glass = v.glass;
+    let b = particle_vertex(p, vi);
+    var o: LayeredOut;
+    o.pos = b.pos;
+    o.uv = b.uv;
+    o.color = b.color;
+    o.light = b.light;
+    o.dist = b.dist;
+    o.alpha_mul = b.alpha_mul;
+    o.blend = b.blend;
+    o.soft = b.soft;
+    o.vw = b.vw;
+    o.frames = vec4<f32>(v.uv0, v.uv1);
+    o.cell = v.cell;
+    let corner = vec2<f32>(b.uv.x * 2.0 - 1.0, 1.0 - b.uv.y * 2.0);
+    o.layer_uv = vec4<f32>(
+        layer_place(corner, v.detail, bitcast<f32>(v.packed.x)),
+        layer_place(corner, v.warp, bitcast<f32>(v.packed.y)),
+    );
+    o.layer = vec3<f32>(unpack2x16float(v.packed.z), bitcast<f32>(v.packed.w));
     return o;
 }
 
@@ -1283,24 +1403,62 @@ fn fs_fx_particle(in: VOut) -> @location(0) vec4<f32> {
     if (in.blend > 0.0) {
         f1 = textureSampleGrad(tex, samp, in.uv2, dx, dy);
     }
-    let tex_a = mix(f0.a, f1.a, in.blend);
-    var v_a = in.color.a * in.dist;
-    if (v_a * tex_a <= 1e-4) {
+    let c = mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend);
+    return particle_shade(in.pos, in.color, in.light, in.dist, in.alpha_mul, in.soft, in.vw, vec4<f32>(c, mix(f0.a, f1.a, in.blend)));
+}
+
+// ParticleCustomFS past its texture reads: `texel` premultiplied.
+fn particle_shade(pos: vec4<f32>, color: vec4<f32>, light: vec3<f32>, dist: f32, alpha_mul: f32, soft: vec2<f32>, vw: f32, texel: vec4<f32>) -> vec4<f32> {
+    var v_a = color.a * dist;
+    if (v_a * texel.a <= 1e-4) {
         discard;
     }
-    let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    if (in.pos.z < s * (1.0 - 0.0015) || fx_behind_surface(in.pos)) {
+    let s = textureLoad(scene_depth, vec2<i32>(floor(pos.xy)), 0);
+    if (pos.z < s * (1.0 - 0.0015) || fx_behind_surface(pos)) {
         discard;
     }
-    if (in.soft.x > 0.0) {
+    if (soft.x > 0.0) {
         let sd = select(SOFT_DEPTH_MAX, min(tone.e_on.z / max(s, 1e-9), SOFT_DEPTH_MAX), s > 0.0);
-        let pd = min(in.vw - in.soft.y, SOFT_DEPTH_MAX - 1.0 / in.soft.x);
-        v_a *= clamp(abs(sd - pd) * in.soft.x, 0.0, 1.0);
+        let pd = min(vw - soft.y, SOFT_DEPTH_MAX - 1.0 / soft.x);
+        v_a *= clamp(abs(sd - pd) * soft.x, 0.0, 1.0);
     }
-    let c = mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend) * in.color.rgb;
-    let lin = c * c * in.light;
+    let c = texel.rgb * color.rgb;
+    let lin = c * c * light;
     let enc = sqrt(clamp(max(lin, vec3<f32>(0.0)) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
-    return vec4<f32>(enc * v_a, v_a * tex_a * in.alpha_mul);
+    return vec4<f32>(enc * v_a, v_a * texel.a * alpha_mul);
+}
+
+@group(2) @binding(0) var detail_tex: texture_2d<f32>;
+@group(2) @binding(1) var detail_samp: sampler;
+@group(3) @binding(0) var warp_tex: texture_2d<f32>;
+@group(3) @binding(1) var warp_samp: sampler;
+
+// ParticleEmitter's Detail, Warp and AlphaErosion. From Roblox's
+// announcement of the beta (December 2026): the warp texture's red and green
+// are a signed UV offset, 0.5 none; erosion takes the base texture's low
+// alphas first and leaves the high ones crisp; the detail goes on afterwards
+// and never raises the opacity. The erosion's curve and the detail's blend
+// (a product) aren't published: estimated.
+@fragment
+fn fs_fx_layered(in: LayeredOut) -> @location(0) vec4<f32> {
+    let dx = dpdx(in.uv) * in.cell;
+    let dy = dpdy(in.uv) * in.cell;
+    let ddx = dpdx(in.layer_uv.xy);
+    let ddy = dpdy(in.layer_uv.xy);
+    let warp = textureSample(warp_tex, warp_samp, in.layer_uv.zw).rg * 2.0 - 1.0;
+    // (kept within the flipbook's frame)
+    let uv = clamp(in.uv + warp * in.layer.x, vec2<f32>(0.0), vec2<f32>(1.0)) * in.cell;
+    let f0 = textureSampleGrad(tex, samp, in.frames.xy + uv, dx, dy);
+    var f1 = f0;
+    if (in.blend > 0.0) {
+        f1 = textureSampleGrad(tex, samp, in.frames.zw + uv, dx, dy);
+    }
+    let base = vec4<f32>(mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend), mix(f0.a, f1.a, in.blend));
+    let alpha = clamp((base.a - in.layer.z) / max(1.0 - in.layer.z, 1e-4), 0.0, 1.0);
+    let detail = textureSampleGrad(detail_tex, detail_samp, in.layer_uv.xy + warp * in.layer.y, ddx, ddy);
+    let k = alpha * detail.a;
+    return particle_shade(in.pos, in.color, in.light, in.dist, in.alpha_mul, in.soft, in.vw,
+        vec4<f32>(base.rgb / max(base.a, 1e-4) * detail.rgb * k, k));
 }
 
 // Studio's ParticleCurveCrazySparklesFS (Sparkles): straight RGBA sparkles_main.dds
@@ -1632,6 +1790,7 @@ pub struct WorldGuiPass {
     curve_add_pipeline: wgpu::RenderPipeline,
     curve_crazy_pipeline: wgpu::RenderPipeline,
     curve_modulate_pipeline: wgpu::RenderPipeline,
+    layered_pipeline: wgpu::RenderPipeline,
     /// SurfaceGuis kept on the GPU (`SurfaceRun`): their pipelines into the
     /// shown view (`draw`) and the R10G10B10A2 scene buffer (`effects`); the
     /// kept meshes; and the frame's placements (a storage binding: never
@@ -1646,7 +1805,7 @@ pub struct WorldGuiPass {
     storage_buffers: bool,
     /// Vertex / index buffers kept from frame to frame, grown as needed
     /// (Studio's particle buffer is one 4 MB dynamic vertex buffer).
-    bufs: [Option<wgpu::Buffer>; 5],
+    bufs: [Option<wgpu::Buffer>; 6],
     previous_fx: FxUploads,
     /// The glass and its lists (FxFrame::glass / glass_idx), never empty.
     glass: [Option<wgpu::Buffer>; 2],
@@ -1663,6 +1822,8 @@ pub struct WorldGuiPass {
     scratch_vertices: Vec<GuiVertex>,
     scratch_indices: Vec<u32>,
     scratch_draws: Vec<(Kind, wgpu::BindGroup, u32, u32, u32)>,
+    /// The detail and warp textures of `Kind::Layered` draws.
+    scratch_layers: Vec<[wgpu::BindGroup; 2]>,
 }
 
 /// Studio's R10G10B10A2 sqrt-encoded scene target
@@ -1720,6 +1881,8 @@ enum Kind {
     CurveCrazy,
     CurveModulate,
     Surface,
+    /// (the index of its textures in `scratch_layers`)
+    Layered(u32),
 }
 
 // The FX buffers persist between submits. Skip identical writes before they
@@ -1733,6 +1896,7 @@ struct FxUploads {
     vertices: Vec<u8>,
     indices: Vec<u8>,
     particles: Vec<u8>,
+    layered: Vec<u8>,
 }
 
 fn changed(previous: &mut Vec<u8>, bytes: &[u8], limit: usize) -> bool {
@@ -2288,9 +2452,15 @@ impl WorldGuiPass {
             bind_group_layouts: &[Some(&depth_bgl), Some(&tex_bgl)],
             immediate_size: 0,
         });
+        let layered_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("effects layered particles"),
+            bind_group_layouts: &[Some(&depth_bgl), Some(&tex_bgl), Some(&tex_bgl), Some(&tex_bgl)],
+            immediate_size: 0,
+        });
         let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32x2, 3 => Unorm8x4, 4 => Float32x3, 5 => Float32, 6 => Float32x3, 7 => Float32x2];
         let strip_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Unorm8x4, 4 => Float32x2, 5 => Float32x4, 6 => Float32x3, 7 => Uint32x2, 8 => Float32x4, 9 => Float32];
         let particle_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32, 4 => Float32x3, 5 => Float32, 6 => Float32x2, 7 => Float32x2, 8 => Float32x2, 9 => Unorm8x4, 11 => Float32x4, 12 => Float32x3, 13 => Uint32x2];
+        let layered_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32, 4 => Float32x3, 5 => Float32, 6 => Float32x2, 7 => Float32x2, 8 => Float32x2, 9 => Unorm8x4, 11 => Float32x4, 12 => Float32x3, 13 => Uint32x2, 10 => Float32x4, 14 => Float32x4, 15 => Uint32x4];
         let surface_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Unorm8x4, 3 => Uint32];
         let gui_into = |label: &str, vs_entry: &str, stride: usize, attributes: &[wgpu::VertexAttribute]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -2430,7 +2600,7 @@ impl WorldGuiPass {
             let scene = fs_entry != "fs_fx_gui";
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&layout),
+                layout: Some(if vs_entry == "vs_layered" { &layered_layout } else { &layout }),
                 vertex: wgpu::VertexState {
                     module: &module,
                     entry_point: Some(vs_entry),
@@ -2478,6 +2648,7 @@ impl WorldGuiPass {
         let curve_add_pipeline = fx_into("effects curve add", FX_BUF_FORMAT, "vs_sparkles", "fs_fx_curve_add", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
         let curve_crazy_pipeline = fx_into("effects curve crazy", FX_BUF_FORMAT, "vs_sparkles", "fs_fx_curve_crazy", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
         let curve_modulate_pipeline = fx_into("effects curve modulate", FX_BUF_FORMAT, "vs_particle", "fs_fx_curve_modulate", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
+        let layered_pipeline = fx_into("effects layered particles", FX_BUF_FORMAT, "vs_layered", "fs_fx_layered", std::mem::size_of::<FxLayered>(), wgpu::VertexStepMode::Instance, &layered_attrs);
         let surface_pipelines = [
             surface_pipeline,
             fx_into("world gui surfaces effects", FX_BUF_FORMAT, "vs_surface", "fs_fx_gui", std::mem::size_of::<SurfaceVertex>(), wgpu::VertexStepMode::Vertex, &surface_attrs),
@@ -2532,6 +2703,7 @@ impl WorldGuiPass {
             curve_add_pipeline,
             curve_crazy_pipeline,
             curve_modulate_pipeline,
+            layered_pipeline,
             surface_pipelines,
             surface: SurfaceStore { slot_cap: (!storage_buffers).then_some(UNIFORM_MAX_PLACES), ..Default::default() },
             places: device.create_buffer(&wgpu::BufferDescriptor {
@@ -2560,6 +2732,7 @@ impl WorldGuiPass {
             scratch_vertices: Vec::new(),
             scratch_indices: Vec::new(),
             scratch_draws: Vec::new(),
+            scratch_layers: Vec::new(),
             sun_atlas: device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("unshadowed GUI fallback"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
                 mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
@@ -3056,6 +3229,8 @@ impl WorldGuiPass {
         vertices.clear();
         indices.clear();
         draws.clear();
+        let mut layers = std::mem::take(&mut self.scratch_layers);
+        layers.clear();
         // (the texture of the last draw when it is a SurfaceGui's: runs of
         // several GUIs with one texture are one draw)
         let mut surface_texture = None;
@@ -3107,6 +3282,16 @@ impl WorldGuiPass {
                 FxKind::CurveAdd => Kind::CurveAdd,
                 FxKind::CurveCrazy => Kind::CurveCrazy,
                 FxKind::CurveModulate => Kind::CurveModulate,
+                FxKind::Layered => {
+                    // (a texture still loading draws as none, and a white
+                    // detail texture as no detail; without a warp texture
+                    // the particle's warp strengths are 0)
+                    layers.push(d.layers.map(|id| {
+                        let bg = (id != egui::TextureId::default()).then(|| group(self, id, true)).flatten();
+                        bg.unwrap_or_else(|| self.white.clone())
+                    }));
+                    Kind::Layered(layers.len() as u32 - 1)
+                }
             };
             draws.push((kind, bg, d.start, d.end, at));
         }
@@ -3115,6 +3300,7 @@ impl WorldGuiPass {
         self.scratch_vertices = vertices;
         self.scratch_indices = indices;
         self.scratch_draws = draws;
+        self.scratch_layers = layers;
         if self.scratch_draws.is_empty() {
             return None;
         }
@@ -3144,9 +3330,9 @@ impl WorldGuiPass {
             )
         };
         let prev = &mut self.previous_fx;
-        let (g0_cap, g1_cap, b0_cap, b1_cap, b2_cap, b3_cap, b4_cap) = {
+        let (g0_cap, g1_cap, b0_cap, b1_cap, b2_cap, b3_cap, b4_cap, b5_cap) = {
             let [g0, g1] = &mut self.glass;
-            let [b0, b1, b2, b3, b4] = &mut self.bufs;
+            let [b0, b1, b2, b3, b4, b5] = &mut self.bufs;
             let (g0_cap, g1_cap) = if self.storage_buffers {
                 (
                     ensure_fx_buf(device, g0, &mut prev.glass, st, raw_glass.len()),
@@ -3169,7 +3355,8 @@ impl WorldGuiPass {
             let b2_cap = ensure_fx_buf(device, b2, &mut prev.vertices, v, std::mem::size_of_val(f.strips.as_slice()));
             let b3_cap = ensure_fx_buf(device, b3, &mut prev.indices, i, std::mem::size_of_val(f.indices.as_slice()));
             let b4_cap = ensure_fx_buf(device, b4, &mut prev.particles, v, std::mem::size_of_val(f.particles.as_slice()));
-            (g0_cap, g1_cap, b0_cap, b1_cap, b2_cap, b3_cap, b4_cap)
+            let b5_cap = ensure_fx_buf(device, b5, &mut prev.layered, v, std::mem::size_of_val(f.layered.as_slice()));
+            (g0_cap, g1_cap, b0_cap, b1_cap, b2_cap, b3_cap, b4_cap, b5_cap)
         };
         let min_g0 = if self.storage_buffers { std::mem::size_of::<FxGlass>() } else { raw_glass.len() };
         let min_g1 = if self.storage_buffers { std::mem::size_of::<u32>() } else { raw_glass_idx.len() };
@@ -3201,6 +3388,7 @@ impl WorldGuiPass {
         let strip_v_count = (b2_cap / std::mem::size_of::<FxVertex>()).min(f.strips.len());
         let strip_i_count = (b3_cap / std::mem::size_of::<u32>()).min(f.indices.len());
         let part_count = (b4_cap / std::mem::size_of::<FxParticle>()).min(f.particles.len());
+        let layered_count = (b5_cap / std::mem::size_of::<FxLayered>()).min(f.layered.len());
 
         // Clamp/filter draw ranges to uploaded buffer bounds so out-of-bounds
         // GPU draws can never happen even under severe VRAM pressure.
@@ -3232,6 +3420,10 @@ impl WorldGuiPass {
                 *end = (*end).min(part_count as u32);
                 *start < *end
             }
+            Kind::Layered(_) => {
+                *end = (*end).min(layered_count as u32);
+                *start < *end
+            }
         });
         if self.scratch_draws.is_empty() || crate::gpu_health::lost().is_some() {
             self.scratch_draws.clear();
@@ -3255,6 +3447,7 @@ impl WorldGuiPass {
         let strip_bytes: &[u8] = bytemuck::cast_slice(&f.strips[..strip_v_count]);
         let strip_idx_bytes: &[u8] = bytemuck::cast_slice(&f.indices[..strip_i_count]);
         let part_bytes: &[u8] = bytemuck::cast_slice(&f.particles[..part_count]);
+        let layered_bytes: &[u8] = bytemuck::cast_slice(&f.layered[..layered_count]);
         let slot = usize::from(fx_any);
         {
             let _scope = rustudio_core::bench::scope("fx_tone_write");
@@ -3312,7 +3505,7 @@ impl WorldGuiPass {
             self.depth_binding[slot].as_ref().expect("depth bindings initialized").group.clone()
         };
         let _buffers = rustudio_core::bench::scope("fx_draw_buffer_upload");
-        let [b0, b1, b2, b3, b4] = &self.bufs;
+        let [b0, b1, b2, b3, b4, b5] = &self.bufs;
         if !self.scratch_indices.is_empty() {
             let _upload = rustudio_core::bench::scope("gui_world_mesh_upload");
             fill_existing(&mut self.staging, queue, direct_queue, encoder, b0, vert_bytes);
@@ -3326,6 +3519,9 @@ impl WorldGuiPass {
         }
         if changed(&mut prev.particles, part_bytes, 32 << 10) {
             fill_existing(&mut self.staging, queue, direct_queue, encoder, b4, part_bytes);
+        }
+        if changed(&mut prev.layered, layered_bytes, 32 << 10) {
+            fill_existing(&mut self.staging, queue, direct_queue, encoder, b5, layered_bytes);
         }
         if !self.surface.pending.is_empty() {
             let _upload = rustudio_core::bench::scope("gui_surface_upload");
@@ -3354,6 +3550,7 @@ impl WorldGuiPass {
         const MAX_VERTS_CAP: usize = 131_072;
         const MAX_INDICES_CAP: usize = 262_144;
         const MAX_DRAWS_CAP: usize = 4_096;
+        self.scratch_layers.clear();
         self.scratch_draws.clear();
         if self.scratch_draws.capacity() > MAX_DRAWS_CAP {
             self.scratch_draws.shrink_to(MAX_DRAWS_CAP);
@@ -3373,7 +3570,7 @@ impl WorldGuiPass {
         let mut bound = None;
         for (kind, bg, start, end, _) in &self.scratch_draws[range] {
             if bound != Some(*kind) {
-                let [b0, b1, b2, b3, b4] = &self.bufs;
+                let [b0, b1, b2, b3, b4, b5] = &self.bufs;
                 match kind {
                     Kind::Gui => {
                         let (Some(vb), Some(ib)) = (b0, b1) else { continue };
@@ -3418,19 +3615,27 @@ impl WorldGuiPass {
                         pass.set_pipeline(pipes[7]);
                         pass.set_vertex_buffer(0, vb.slice(..));
                     }
+                    Kind::Layered(i) => {
+                        let Some(vb) = b5 else { continue };
+                        let [detail, warp] = &self.scratch_layers[*i as usize];
+                        pass.set_pipeline(&self.layered_pipeline);
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                        pass.set_bind_group(2, detail, &[]);
+                        pass.set_bind_group(3, warp, &[]);
+                    }
                 }
                 bound = Some(*kind);
             }
             pass.set_bind_group(1, bg, &[]);
             let tris = match kind {
-                Kind::Particles | Kind::Sparkles | Kind::CurveAdd | Kind::CurveCrazy | Kind::CurveModulate => {
+                Kind::Particles | Kind::Sparkles | Kind::CurveAdd | Kind::CurveCrazy | Kind::CurveModulate | Kind::Layered(_) => {
                     2 * (end - start)
                 }
                 _ => (end - start) / 3,
             };
             rustudio_core::bench::perf::draw(rustudio_core::bench::perf::UI3D, 1, tris as u64);
             match kind {
-                Kind::Particles | Kind::Sparkles | Kind::CurveAdd | Kind::CurveCrazy | Kind::CurveModulate => {
+                Kind::Particles | Kind::Sparkles | Kind::CurveAdd | Kind::CurveCrazy | Kind::CurveModulate | Kind::Layered(_) => {
                     pass.draw(0..6, *start..*end)
                 }
                 _ => pass.draw_indexed(*start..*end, 0, 0..1),
@@ -3801,6 +4006,8 @@ mod tests {
         )
         .validate(&module)
         .expect("world_gui WGSL validation failed");
+        assert!(module.entry_points.iter().any(|e| e.name == "vs_layered"));
+        assert!(module.entry_points.iter().any(|e| e.name == "fs_fx_layered"));
         assert!(module.entry_points.iter().any(|e| e.name == "fs_fx_curve_add"));
         assert!(module.entry_points.iter().any(|e| e.name == "fs_hdr_curve_add"));
         assert!(module.entry_points.iter().any(|e| e.name == "fs_fx_curve_crazy"));

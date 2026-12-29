@@ -4982,6 +4982,7 @@ dependencies = [
  "egui-wgpu",
  "flate2",
  "glam 0.30.10",
+ "half",
  "image",
  "log",
  "pollster 1.0.1",

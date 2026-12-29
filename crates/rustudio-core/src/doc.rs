@@ -766,6 +766,17 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
             });
             folder.default_properties.entry("IconTint").or_insert(black);
         }
+        if let Some(emitter) = db.classes.get_mut("ParticleEmitter") {
+            for (name, default) in particle_layer_defaults() {
+                let ty = default.ty();
+                emitter.properties.entry(name).or_insert_with(|| {
+                    let mut p = PropertyDescriptor::new(name, DataType::Value(ty));
+                    p.scriptability = Scriptability::ReadWrite;
+                    p
+                });
+                emitter.default_properties.entry(name).or_insert(default);
+            }
+        }
         // A mesh part or union without mass values of its own has NaN in
         // Studio: its mass then comes from its collision data or its box.
         let unknown = Vector3::new(f32::NAN, f32::NAN, f32::NAN);
@@ -783,6 +794,42 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
         }
         db
     })
+}
+
+/// ParticleEmitter's Detail, Warp and AlphaErosion properties (Studio 0.749's
+/// "ParticleEmitter Detail & Warp Effects" beta), which the bundled database
+/// predates, with what a new emitter reads in Studio (tools/gen_stubs.py
+/// KNOWN_DEFAULTS).
+fn particle_layer_defaults() -> [(&'static str, Variant); 19] {
+    use rbx_dom_weak::types::{Content, NumberRange, NumberSequence, NumberSequenceKeypoint};
+    let seq = |v: f32| {
+        Variant::NumberSequence(NumberSequence {
+            keypoints: vec![NumberSequenceKeypoint::new(0.0, v, 0.0), NumberSequenceKeypoint::new(1.0, v, 0.0)],
+        })
+    };
+    let zero = || Variant::NumberRange(NumberRange::new(0.0, 0.0));
+    let content = |uri: &str| Variant::Content(Content::from_uri(uri));
+    [
+        ("AlphaErosion", seq(0.0)),
+        ("BaseWarpStrength", seq(1.0)),
+        ("DetailContent", content("rbxassetid://122825750317644")),
+        ("DetailEnabled", Variant::Bool(false)),
+        ("DetailRotSpeed", zero()),
+        ("DetailRotation", zero()),
+        ("DetailScrollSpeedX", seq(0.0)),
+        ("DetailScrollSpeedY", seq(0.0)),
+        ("DetailSize", seq(1.0)),
+        ("DetailSquash", seq(0.0)),
+        ("DetailWarpStrength", seq(1.0)),
+        ("WarpContent", content("rbxassetid://109051681185542")),
+        ("WarpEnabled", Variant::Bool(false)),
+        ("WarpRotSpeed", zero()),
+        ("WarpRotation", zero()),
+        ("WarpScrollSpeedX", seq(0.0)),
+        ("WarpScrollSpeedY", seq(0.0)),
+        ("WarpSize", seq(1.0)),
+        ("WarpSquash", seq(0.0)),
+    ]
 }
 
 /// Whether `class` is a known, instantiable Roblox class (present in the
@@ -12292,6 +12339,45 @@ mod spill_tests {
         assert_eq!(prop("PlayerRole", "Tags"), Some(Variant::BinaryString(tags)));
         assert_eq!(prop("PlayerRole", "SomeBlob"), Some(bytes(&[0, 1, 2])));
         assert_eq!(prop("ProximityPrompt", "CollisionGroup"), Some(Variant::String("doors".into())));
+    }
+
+    /// ParticleEmitter's Detail, Warp and AlphaErosion survive both file
+    /// formats, and an emitter saved without them reads the defaults.
+    #[test]
+    fn particle_layer_properties_round_trip() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let defaults = super::particle_layer_defaults();
+        let set = |v: &Variant| match v {
+            Variant::Bool(_) => Variant::Bool(true),
+            Variant::Content(_) => Variant::Content(rbx_dom_weak::types::Content::from_uri("rbxassetid://7")),
+            Variant::NumberRange(_) => Variant::NumberRange(rbx_dom_weak::types::NumberRange::new(-3.0, 4.0)),
+            Variant::NumberSequence(s) => {
+                let mut s = s.clone();
+                s.keypoints[1].value = 2.5;
+                Variant::NumberSequence(s)
+            }
+            v => panic!("{v:?}"),
+        };
+        let mut full = InstanceBuilder::new("ParticleEmitter").with_name("Full");
+        for (name, v) in &defaults {
+            full = full.with_property(*name, set(v));
+        }
+        let full = dom.insert(root, full);
+        let plain = dom.insert(root, InstanceBuilder::new("ParticleEmitter").with_name("Plain"));
+        let (mut xml, mut binary) = (Vec::new(), Vec::new());
+        xml_to_writer(&dom, &[full, plain], &mut xml).unwrap();
+        binary_serializer().serialize(&mut binary, &dom, &[full, plain]).unwrap();
+        for bytes in [xml, binary] {
+            let mut doc = Document::new_place();
+            doc.dom = Document::decode(&bytes).unwrap();
+            let find = |n: &str| doc.dom.descendants().find(|i| i.name == n).unwrap().referent();
+            let (full, plain) = (find("Full"), find("Plain"));
+            for (name, v) in &defaults {
+                assert_eq!(doc.prop(full, name), Some(set(v)), "{name}");
+                assert_eq!(doc.prop(plain, name).as_ref(), Some(v), "{name}");
+            }
+        }
     }
 
     #[test]

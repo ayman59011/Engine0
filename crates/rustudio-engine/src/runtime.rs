@@ -21737,6 +21737,51 @@ mod tests {
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
     }
 
+    /// ParticleEmitter's Detail, Warp and AlphaErosion are stored where the
+    /// renderer and a saved place read them (they were stubs, whose writes
+    /// stay with the script).
+    #[test]
+    fn particle_layers_are_written_to_the_document() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let e = d.dom.insert(ws, InstanceBuilder::new("ParticleEmitter").with_name("E"));
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let src = r#"
+            local e = workspace.E
+            assert(e.DetailEnabled == false and e.WarpEnabled == false)
+            assert(e.AlphaErosion == NumberSequence.new(0) and e.BaseWarpStrength == NumberSequence.new(1))
+            assert(e.DetailSize == NumberSequence.new(1) and e.WarpRotation == NumberRange.new(0))
+            assert(e.WarpContent.Uri == "rbxassetid://109051681185542", tostring(e.WarpContent.Uri))
+            assert(not pcall(function() e.AlphaErosion = 0.5 end))
+            assert(not pcall(function() e.DetailRotSpeed = "x" end))
+            local changed = 0
+            e:GetPropertyChangedSignal("AlphaErosion"):Connect(function() changed += 1 end)
+            e.DetailEnabled = 1
+            e.AlphaErosion = NumberSequence.new(0, 1)
+            e.WarpContent = Content.fromUri("rbxassetid://7")
+            e.WarpRotSpeed = NumberRange.new(-5, 5)
+            assert(e.DetailEnabled == true and e.AlphaErosion == NumberSequence.new(0, 1))
+            local c = e:Clone()
+            assert(c.WarpContent.Uri == "rbxassetid://7" and c.WarpRotSpeed == NumberRange.new(-5, 5))
+            task.wait()
+            print("layers passed", changed)
+        "#;
+        let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", src.to_string()));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..5 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        assert!(w.output.iter().any(|(_, s)| s.starts_with("layers passed 1")), "{:?}", w.output);
+        let stored = &w.d().dom.get_by_ref(e).unwrap().properties;
+        assert!(matches!(stored.get(&"DetailEnabled".into()), Some(Variant::Bool(true))), "{stored:?}");
+        assert!(matches!(stored.get(&"AlphaErosion".into()), Some(Variant::NumberSequence(s)) if s.keypoints[1].value == 1.0), "{stored:?}");
+        assert!(matches!(stored.get(&"WarpContent".into()), Some(Variant::Content(c)) if c.as_uri() == Some("rbxassetid://7")), "{stored:?}");
+    }
+
     #[test]
     fn folder_icon_tint_uses_studio_byte_channels() {
         let out = run(r#"

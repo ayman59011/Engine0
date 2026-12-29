@@ -2797,6 +2797,96 @@ mod cull_tests {
         }
     }
 
+    /// ParticleEmitter's Detail, Warp and AlphaErosion on the GPU.
+    #[test]
+    fn layered_particles_show_detail_warp_and_erosion() {
+        use crate::world_gui::{FxFrame, FxLayered, FxParticle};
+        use egui::{Color32, TextureId};
+
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, _)) = setup() else { return };
+        let cam = crate::camera::Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0, ..Default::default() };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(96.0, 96.0));
+        let doc = rustudio_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.5); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        let frame = Frame {
+            globals: fl.globals,
+            postfx: Default::default(),
+            quality: None,
+            cull_view_proj: cam.view_proj(rect),
+            fov_y: cam.fov_deg.to_radians(),
+            lights: &[],
+            shadows: false,
+            immediate_shadows: true,
+            sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+            lines: &[],
+            sky: false,
+            water: Default::default(),
+            clouds: None,
+            probe: None,
+            wireframe: false,
+            adorn: &[],
+        };
+        // (straight RGBA, as content textures are uploaded)
+        let texture = |id: u64, at: &dyn Fn(usize) -> [u8; 4]| {
+            let pixels = (0..64 * 64).map(|i| { let [r, g, b, a] = at(i % 64); Color32::from_rgba_premultiplied(r, g, b, a) }).collect();
+            let image = egui::ColorImage::new([64, 64], pixels);
+            let delta = egui::epaint::ImageDelta::full(image, egui::TextureOptions::LINEAR);
+            rs.renderer.write().update_texture(&rs.device, &rs.queue, TextureId::Managed(id), &delta);
+            TextureId::Managed(id)
+        };
+        // White to the left, green to the right; half as opaque there.
+        let halves = texture(71, &|x| if x < 32 { [255; 4] } else { [0, 255, 0, 255] });
+        let soft = texture(72, &|x| if x < 32 { [255; 4] } else { [255, 255, 255, 100] });
+        let red = texture(73, &|_| [255, 0, 0, 255]);
+        let push = texture(74, &|_| [255, 128, 0, 255]);
+        let none = TextureId::default();
+        let quad = FxParticle {
+            centre: [0.0, 0.0, -8.0], e1: [4.0, 0.0, 0.0], e2: [0.0, 4.0, 0.0], cell: [1.0; 2],
+            color: [255; 4], look: [1.0, 0.0, 0.0, 1.0], ..Default::default()
+        };
+        // Warp strengths are UVs here.
+        let layered = |warp: f32, erosion: f32| FxLayered {
+            particle: quad,
+            detail: [1.0, 1.0, 0.0, 0.0],
+            warp: [1.0, 1.0, 0.0, 0.0],
+            packed: [0, 0, u32::from(half::f16::from_f32(warp).to_bits()), erosion.to_bits()],
+        };
+        let mut shot = |fill: &dyn Fn(&mut FxFrame)| {
+            let mut fx = FxFrame { vp: cam.view_proj_reverse_z_rel(rect).to_cols_array_2d(), cam_back: [0.0, 0.0, 1.0, 0.0], ..Default::default() };
+            fill(&mut fx);
+            // (a texture's mips are made on a thread: a few frames)
+            for _ in 0..4 {
+                r.render_with_effects(&rs, [96, 96], &frame, Some(&fx));
+                r.finish_frame(&rs);
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            let px = r.read_frame(&rs).unwrap().2;
+            move |x: usize| { let i = (48 * 96 + x) * 4; [px[i], px[i + 1], px[i + 2]].map(i32::from) }
+        };
+        let near = |a: [i32; 3], b: [i32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 2);
+        let sky = shot(&|_| {});
+        // The quad spans pixels 24..72.
+        let plain = shot(&|f| f.push_particles(halves, &[quad]));
+        let (white, green) = (plain(36), plain(60));
+        assert!(!near(white, sky(36)) && white[0] > green[0] + 80, "{white:?} {green:?}");
+        // Nothing on: the plain particle.
+        let same = shot(&|f| f.push_layered(halves, [none; 2], &[layered(0.0, 0.0)]));
+        assert!(near(same(36), white) && near(same(60), green), "{:?} {:?}", same(36), same(60));
+        // The detail texture tints it: white turns red, green black.
+        let detail = shot(&|f| f.push_layered(halves, [red, none], &[layered(0.0, 0.0)]));
+        assert!(detail(36)[0] > detail(36)[1] + 80 && detail(60)[1] < green[1] - 80, "{:?} {:?}", detail(36), detail(60));
+        // Full red moves the UVs right, so the edge at 48 goes to 36.
+        let warp = shot(&|f| f.push_layered(halves, [none, push], &[layered(0.25, 0.0)]));
+        assert!(near(warp(30), white) && near(warp(42), green), "{:?} {:?}", warp(30), warp(42));
+        // Erosion takes the soft half and leaves the opaque one as it was.
+        let eroded = shot(&|f| f.push_layered(soft, [none; 2], &[layered(0.0, 0.6)]));
+        assert!(near(eroded(36), white) && near(eroded(60), sky(60)), "{:?} {:?} {:?}", eroded(36), eroded(60), sky(60));
+        let gone = shot(&|f| f.push_layered(soft, [none; 2], &[layered(0.0, 1.0)]));
+        assert!(near(gone(36), sky(36)), "{:?}", gone(36));
+    }
+
     #[test]
     fn transparent_host_decals_respect_glass_and_opaque_wall_decals() {
         let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
