@@ -1,11 +1,8 @@
 name: Web Check
 
+# Manual only in Engine0 while the app is being developed.
 on:
-  push:
-    branches: [main]
-    paths-ignore: ['**.md', 'docs/**']
-  pull_request:
-    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
 
 permissions:
   contents: read

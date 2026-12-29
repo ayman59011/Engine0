@@ -469,8 +469,22 @@ pub fn open_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Opens a web address in the default browser.
+/// Whether `url` is a plain http(s) address: what [`open_url`] hands to the
+/// system. Anything else (a file, a program, another scheme, an option) would
+/// have the system open or run it.
+fn is_web_url(url: &str) -> bool {
+    let after = |scheme: &str| url.get(..scheme.len()).filter(|s| s.eq_ignore_ascii_case(scheme)).map(|_| &url[scheme.len()..]);
+    after("https://")
+        .or_else(|| after("http://"))
+        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with(['/', '\\', '?', '#']))
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>'))
+}
+
+/// Opens a web address in the default browser. Only http(s) addresses are.
 pub fn open_url(url: &str) -> std::io::Result<()> {
+    if !is_web_url(url) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a web address"));
+    }
     #[cfg(target_os = "ios")]
     {
         crate::ios_ffi::open_url(url);
@@ -491,10 +505,29 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .map(|_| ())
+        // Straight to the shell's URL handler. `cmd /C start` would read an
+        // `&` in the address as the start of another command.
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (verb, target) = (wide("open"), wide(url));
+        // SAFETY: both strings are NUL-terminated and outlive the call; the
+        // other pointers may be null.
+        let r = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // Above 32 is success; the rest are error codes.
+        if r as isize > 32 {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("Windows couldn't open the address (code {})", r as isize)))
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -770,6 +803,21 @@ mod tests {
     use super::*;
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn only_web_addresses_are_opened() {
+        for ok in ["https://create.roblox.com/store/asset/1", "HTTP://example.com/a?b=1&c=2#d", "https://example.com/caf\u{e9}"] {
+            assert!(super::is_web_url(ok), "{ok}");
+        }
+        for bad in [
+            "", "https://", "https:///x", "calc.exe", "C:\\Windows\\System32\\calc.exe", "\\\\host\\share\\x.exe",
+            "file:///C:/x.exe", "ms-settings:", "javascript:alert(1)", "--help", " https://example.com",
+            "https://example.com/a b", "https://example.com/\"&calc", "https://example.com/\n", "\u{e9}\u{e9}\u{e9}\u{e9}",
+        ] {
+            assert!(!super::is_web_url(bad), "{bad:?}");
+            assert!(super::open_url(bad).is_err(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn a_session_is_alive_only_since_its_process_started() {
         let pid = std::process::id();

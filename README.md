@@ -1,3 +1,8 @@
+> **Engine0** is a modified copy of [rustudio](https://github.com/rustudio-org/rustudio), taken with its
+> history from commit `6eca2b76` (2026-12-29) and kept under the same GPL-3.0 license. It is not an official
+> rustudio build. Changes since then: the realtime connection sends the Roblox session only to `*.roblox.com`
+> over TLS; web addresses open without `cmd.exe` on Windows, and only http(s) ones do; CI runs on demand.
+
 <p align="center">
   <img src="assets/icons/rustudio-256.png" width="128" alt="rustudio icon">
 </p>

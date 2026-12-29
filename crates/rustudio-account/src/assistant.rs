@@ -1041,6 +1041,27 @@ fn establish_http_connect_tunnel(
     Ok(stream)
 }
 
+/// Whether a handshake header may go to `target`, one hop of a connection
+/// that started at `first`. The hub's address comes from a `/negotiate` reply
+/// and each hop may redirect, so neither is a reason to hand over credentials:
+/// the session cookie goes only to `*.roblox.com` over TLS, and the access
+/// token only over TLS to Roblox or to the host it was issued for.
+#[cfg(not(target_arch = "wasm32"))]
+fn realtime_header_allowed(name: &str, target: &tungstenite::http::Uri, first: &tungstenite::http::Uri) -> bool {
+    let is_cookie = name.eq_ignore_ascii_case("cookie");
+    if !is_cookie && !name.eq_ignore_ascii_case("authorization") {
+        return true;
+    }
+    if target.scheme_str() != Some("wss") {
+        return false;
+    }
+    let Some(authority) = target.authority() else {
+        return false;
+    };
+    crate::session::is_roblox_https_url(&format!("https://{authority}/"))
+        || (!is_cookie && first.scheme_str() == Some("wss") && first.authority() == Some(authority))
+}
+
 /// Connects a WebSocket using HTTP CONNECT proxy support (when configured),
 /// RFC 8305 Happy Eyeballs TCP connect with bounded timeouts, explicit TLS
 /// handshake timeouts, and redirect following — avoiding `tungstenite::connect`'s
@@ -1055,6 +1076,7 @@ fn connect_realtime_websocket(
     let mut current_uri: tungstenite::http::Uri = ws_url
         .parse()
         .map_err(|_| Error::new("Realtime: invalid WebSocket URL"))?;
+    let first_uri = current_uri.clone();
 
     for attempt in 0..=REALTIME_MAX_REDIRECTS {
         let is_tls = match current_uri.scheme_str() {
@@ -1090,6 +1112,9 @@ fn connect_realtime_websocket(
             .into_client_request()
             .map_err(|_| Error::new("Realtime: invalid WebSocket request"))?;
         for (k, v) in headers {
+            if !realtime_header_allowed(k, &current_uri, &first_uri) {
+                continue;
+            }
             let name = tungstenite::http::HeaderName::from_bytes(k.as_bytes())
                 .map_err(|_| Error::new("Realtime: invalid header name"))?;
             let val = v
@@ -1994,6 +2019,76 @@ mod tests {
         drop(conn);
         let _ = ws_thread.join();
         let _ = proxy_thread.join();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn realtime_credentials_go_only_to_roblox_over_tls() {
+        let allowed = |name: &str, target: &str, first: &str| {
+            realtime_header_allowed(name, &target.parse().unwrap(), &first.parse().unwrap())
+        };
+        let hub = REALTIME_USERHUB_WS;
+        for name in ["Cookie", "cookie", "Authorization"] {
+            assert!(allowed(name, hub, hub), "{name}");
+            assert!(allowed(name, "wss://edge-hub.roblox.com/userhub", hub), "{name}");
+            for bad in [
+                "wss://evil.example/userhub",
+                "wss://roblox.com.evil.example/userhub",
+                "wss://evilroblox.com/userhub",
+                "wss://edge-hub.roblox.com@evil.example/userhub",
+                "wss://edge-hub.roblox.com:8443/userhub",
+                "ws://edge-hub.roblox.com/userhub",
+            ] {
+                assert!(!allowed(name, bad, hub), "{name} to {bad}");
+            }
+        }
+        // A negotiated third-party hub gets the token made for it, never the
+        // cookie, and passes neither on.
+        let other = "wss://hub.example/userhub";
+        assert!(allowed("Authorization", other, other));
+        assert!(!allowed("Cookie", other, other));
+        assert!(!allowed("Authorization", "wss://evil.example/", other));
+        assert!(allowed("User-Agent", "wss://evil.example/", hub));
+    }
+
+    /// The headers a redirected handshake really sends, read off the socket.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn realtime_redirect_does_not_carry_credentials() {
+        use std::net::TcpListener;
+        fn serve(listener: TcpListener, reply: String) -> std::thread::JoinHandle<String> {
+            std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut got = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n > 0, "handshake ended early");
+                    got.extend_from_slice(&buf[..n]);
+                }
+                s.write_all(reply.as_bytes()).unwrap();
+                String::from_utf8_lossy(&got).to_ascii_lowercase()
+            })
+        }
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = second.local_addr().unwrap();
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let start = first.local_addr().unwrap();
+        let a = serve(
+            first,
+            format!("HTTP/1.1 302 Found\r\nLocation: ws://{target}/x\r\nContent-Length: 0\r\n\r\n"),
+        );
+        let b = serve(second, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".into());
+        let headers = [
+            ("Cookie".to_string(), ".ROBLOSECURITY=not-a-real-one".to_string()),
+            ("Authorization".to_string(), "Bearer not-a-real-one".to_string()),
+            ("User-Agent".to_string(), STUDIO_USER_AGENT.to_string()),
+        ];
+        assert!(connect_realtime_websocket(&format!("ws://{start}/userhub"), &headers, None).is_err());
+        for sent in [a.join().unwrap(), b.join().unwrap()] {
+            assert!(sent.contains("user-agent:"), "{sent}");
+            assert!(!sent.contains("not-a-real-one"), "{sent}");
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
